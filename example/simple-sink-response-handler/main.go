@@ -44,3 +44,7 @@ func (crh *SinkResponseHandler) OnSuccess(ctx *elasticsearch.SinkResponseHandler
 func (crh *SinkResponseHandler) OnError(ctx *elasticsearch.SinkResponseHandlerContext) {
 	fmt.Printf("OnError %v\n", ctx.Err.Error())
 }
+
+func (crh *SinkResponseHandler) OnBeforeBulk(_ *elasticsearch.SinkResponseHandlerBulkContext) {}
+
+func (crh *SinkResponseHandler) OnAfterBulk(_ *elasticsearch.SinkResponseHandlerBulkContext) {}

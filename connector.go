@@ -21,7 +21,7 @@ import (
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
 	"github.com/Trendyol/go-dcp/helpers"
 
-	"github.com/sirupsen/logrus"
+	"github.com/rs/zerolog"
 
 	"github.com/Trendyol/go-dcp/logger"
 
@@ -174,7 +174,7 @@ func newConnector(cf any, mapper Mapper, sinkResponseHandler dcpElasticsearch.Si
 
 	dcp, err := dcp.NewDcp(&cfg.Dcp, connector.listener)
 	if err != nil {
-		logger.Log.Error("Dcp error: %v", err)
+		logger.Log.Error("Dcp error", "error", err)
 		return nil, err
 	}
 
@@ -237,10 +237,8 @@ func (c *ConnectorBuilder) SetMapper(mapper Mapper) *ConnectorBuilder {
 	return c
 }
 
-func (c *ConnectorBuilder) SetLogger(logrus *logrus.Logger) *ConnectorBuilder {
-	logger.Log = &logger.Loggers{
-		Logrus: logrus,
-	}
+func (c *ConnectorBuilder) SetLogger(zero zerolog.Logger) *ConnectorBuilder {
+	logger.Set(zero)
 	return c
 }
 
@@ -290,9 +288,9 @@ func printElasticsearchClusterBlock(label string, es config.Elasticsearch) {
 
 	dst := &bytes.Buffer{}
 	if err := json.Compact(dst, configJSON); err != nil {
-		logger.Log.Error("error while print elasticsearch configuration, err: %v", err)
+		logger.Log.Error("error while print elasticsearch configuration", "error", err)
 		panic(err)
 	}
 
-	logger.Log.Info("using elasticsearch cluster %q config: %v", label, dst.String())
+	logger.Log.Info("using elasticsearch cluster config", "cluster", label, "config", dst.String())
 }
