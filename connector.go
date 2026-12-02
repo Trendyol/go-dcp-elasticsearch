@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -20,8 +21,6 @@ import (
 
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
 	"github.com/Trendyol/go-dcp/helpers"
-
-	"github.com/rs/zerolog"
 
 	"github.com/Trendyol/go-dcp/logger"
 
@@ -237,8 +236,8 @@ func (c *ConnectorBuilder) SetMapper(mapper Mapper) *ConnectorBuilder {
 	return c
 }
 
-func (c *ConnectorBuilder) SetLogger(zero zerolog.Logger) *ConnectorBuilder {
-	logger.Set(zero)
+func (c *ConnectorBuilder) SetLogger(l *slog.Logger) *ConnectorBuilder {
+	logger.Set(l)
 	return c
 }
 
