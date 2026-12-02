@@ -164,7 +164,7 @@ func (b *Bulk) AddActions(
 		if clusterKey != "" {
 			if _, ok := b.esClients[clusterKey]; !ok {
 				err := fmt.Errorf("unknown elasticsearch cluster key %q", clusterKey)
-				logger.Log.Error("error while validating cluster key, err: %v", err)
+				logger.Log.Error("error while validating cluster key", "error", err)
 				panic(err)
 			}
 		}
@@ -299,7 +299,7 @@ func (b *Bulk) flushMessages() {
 		}
 		err := b.bulkRequest()
 		if err != nil && b.sinkResponseHandler == nil {
-			logger.Log.Error("error while bulk request, err: %v", err)
+			logger.Log.Error("error while bulk request", "error", err)
 			panic(err)
 		}
 		if b.sinkResponseHandler != nil {
@@ -351,7 +351,7 @@ func (b *Bulk) requestFunc(
 			r, err := esClient.Bulk(reader)
 			if err != nil {
 				if errors.Is(err, io.ErrUnexpectedEOF) {
-					logger.Log.Warn(fmt.Sprintf("unexpected eof error in attempt: %d", attempt))
+					logger.Log.Warn("unexpected eof error", "attempt", attempt)
 					if attempt != maxRetries {
 						reader.ResetPositions()
 						continue
@@ -479,8 +479,11 @@ func (b *Bulk) attemptBulk(
 	if err != nil {
 		if attempt < retry.MaxRetries && isRetryableTransportErr(err) {
 			logger.Log.Warn(
-				"retrying bulk request after transport error (attempt %d/%d, %d items): %v",
-				attempt+1, retry.MaxRetries, len(pending), err,
+				"retrying bulk request after transport error",
+				"attempt", attempt+1,
+				"maxRetries", retry.MaxRetries,
+				"items", len(pending),
+				"error", err,
 			)
 			return pending
 		}
@@ -495,8 +498,11 @@ func (b *Bulk) attemptBulk(
 		r.Body.Close()
 		if attempt < retry.MaxRetries && isRetryableStatus(status, retry.RetryOnStatus) {
 			logger.Log.Warn(
-				"retrying bulk request after retryable status %d (attempt %d/%d, %d items)",
-				status, attempt+1, retry.MaxRetries, len(pending),
+				"retrying bulk request after retryable status",
+				"status", status,
+				"attempt", attempt+1,
+				"maxRetries", retry.MaxRetries,
+				"items", len(pending),
 			)
 			return pending
 		}
@@ -544,8 +550,10 @@ func (b *Bulk) classifyItemErrors(
 
 	if len(nextPending) > 0 {
 		logger.Log.Warn(
-			"retrying %d bulk item(s) with retryable status (attempt %d/%d)",
-			len(nextPending), attempt+1, retry.MaxRetries,
+			"retrying bulk items with retryable status",
+			"items", len(nextPending),
+			"attempt", attempt+1,
+			"maxRetries", retry.MaxRetries,
 		)
 	}
 	return nextPending
@@ -684,7 +692,7 @@ func panicOnUnauthorized(r *esapi.Response) {
 	}
 
 	err := fmt.Errorf("bulk request is unauthorized %v", r.String())
-	logger.Log.Error("error while bulk request, err: %v", err)
+	logger.Log.Error("error while bulk request", "error", err)
 	panic(err)
 }
 
@@ -784,7 +792,7 @@ func (b *Bulk) getIndexName(collectionName, actionIndexName, clusterKey string) 
 			collectionName,
 			clusterKey,
 		)
-		logger.Log.Error("error while get index name, err: %v", err)
+		logger.Log.Error("error while get index name", "error", err)
 		panic(err)
 	}
 

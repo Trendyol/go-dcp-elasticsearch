@@ -169,6 +169,8 @@ func TestBulk_executeSinkResponseHandler(t *testing.T) {
 		time.Sleep(1 * time.Second)
 
 		// Then
+		sut.LockMetrics()
+		defer sut.UnlockMetrics()
 		if handler.successResult != "1:someIndex" {
 			t.Fatalf("Success Result must be `someIndex:1` but has %s", handler.successResult)
 		}

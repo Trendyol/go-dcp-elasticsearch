@@ -1,7 +1,6 @@
 package client
 
 import (
-	"fmt"
 	"net/http"
 	"time"
 
@@ -9,7 +8,7 @@ import (
 )
 
 type LoggerAdapter struct {
-	Logger logger.Logger
+	Logger *logger.Logger
 }
 
 func (l *LoggerAdapter) LogRoundTrip(req *http.Request, res *http.Response, err error, time time.Time, dur time.Duration) error {
@@ -17,7 +16,7 @@ func (l *LoggerAdapter) LogRoundTrip(req *http.Request, res *http.Response, err 
 		return nil
 	}
 
-	l.Logger.Error(fmt.Sprintf("elasticsearch error: %s", err.Error()))
+	l.Logger.Error("elasticsearch error", "error", err)
 	return nil
 }
 
