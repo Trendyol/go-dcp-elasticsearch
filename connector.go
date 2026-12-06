@@ -2,7 +2,6 @@ package dcpelasticsearch
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,11 +53,6 @@ func (s *shutdownHookCollector) Close() {
 	if s != nil && s.onClose != nil {
 		s.onClose()
 	}
-}
-
-func isContextCanceledPanic(v any) bool {
-	err, ok := v.(error)
-	return ok && errors.Is(err, context.Canceled)
 }
 
 type Connector interface {
@@ -153,7 +147,7 @@ func (c *connector) Start() {
 		}
 		closeElasticsearchClients(c.esClients)
 		c.stopShutdownDrainTimer()
-		if startReturned && fatal != nil && !isContextCanceledPanic(fatal) {
+		if startReturned && fatal != nil {
 			panic(fatal)
 		}
 	}()

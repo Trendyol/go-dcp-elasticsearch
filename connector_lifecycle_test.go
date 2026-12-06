@@ -2,6 +2,8 @@ package dcpelasticsearch
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"net/http"
@@ -400,6 +402,82 @@ func TestConnector_ShutdownHookArmsTimerAndBatchMapperIsolationAndStartRePanicsF
 	ehShut.AfterRebalanceEnd()
 	if !bShut.IsStopping() || !bShut.IsShuttingDown() {
 		t.Fatal("lifecycle hooks cleared shutdown/stopping flag while connector shutdown was active")
+	}
+}
+
+type staticRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f staticRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConnector_RePanicsNonShutdownContextCanceledFatal(t *testing.T) {
+	cancelClient, err := client.NewClient(client.Config{
+		Addresses:    []string{"http://es.local:9200"},
+		DisableRetry: true,
+		Transport: staticRoundTripper(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelClient.Close()
+
+	mkBulk := func() *bulk.Bulk {
+		b, bErr := bulk.NewBulk(&config.Config{
+			Elasticsearch: config.Elasticsearch{
+				BatchSizeLimit:         10,
+				BatchByteSizeLimit:     "10mb",
+				BatchTickerDuration:    time.Hour,
+				ConcurrentRequest:      2,
+				MaxRetries:             1,
+				CollectionIndexMapping: map[string]string{"_default": "idx"},
+			},
+		}, nil, map[string]*client.Client{"": cancelClient}, nil)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+			return time.Now(), "_default", []document.ESActionDocument{
+				document.NewIndexAction([]byte("c1"), []byte(`{}`), nil),
+			}
+		}, nil, nil)
+		return b
+	}
+
+	// connector.Start() must NOT swallow a latched non-shutdown context.Canceled fatal error.
+	bStart := mkBulk()
+	if fatal := bStart.DrainErr(); fatal == nil {
+		t.Fatal("expected non-shutdown context.Canceled latched in pipeline fatalErr")
+	}
+	ready := make(chan struct{})
+	close(ready)
+	conn := &connector{
+		dcp:       &stubDcp{ready: ready},
+		bulk:      bStart,
+		esClients: map[string]*client.Client{"": cancelClient},
+	}
+	var startPanic any
+	func() {
+		defer func() { startPanic = recover() }()
+		conn.Start()
+	}()
+	if pErr, ok := startPanic.(error); !ok || !errors.Is(pErr, context.Canceled) {
+		t.Fatalf("expected connector.Start() to re-panic non-shutdown context.Canceled, got %v", startPanic)
+	}
+
+	// Rebalance hook while active must also re-panic latched non-shutdown context.Canceled.
+	bReb := mkBulk()
+	defer bReb.Close()
+	if fatal := bReb.DrainErr(); fatal == nil {
+		t.Fatal("expected non-shutdown context.Canceled latched before rebalance")
+	}
+	var rebPanic any
+	func() {
+		defer func() { rebPanic = recover() }()
+		(&DcpEventHandler{bulk: bReb}).BeforeRebalanceStart()
+	}()
+	if pErr, ok := rebPanic.(error); !ok || !errors.Is(pErr, context.Canceled) {
+		t.Fatalf("expected BeforeRebalanceStart() to re-panic non-shutdown context.Canceled, got %v", rebPanic)
 	}
 }
 

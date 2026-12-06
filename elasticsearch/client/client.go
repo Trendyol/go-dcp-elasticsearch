@@ -1227,13 +1227,18 @@ func collectURLErrorStrings(err error, depth int, remaining *int, seen map[strin
 		return
 	}
 	*remaining--
+	var asNested error
 	if ue, ok := any(err).(*url.Error); ok {
+		if ue == nil {
+			return
+		}
 		recordURLErrorURL(ue, seen, out)
 	}
 	if asErr, ok := any(err).(interface{ As(any) bool }); ok {
 		var ue *url.Error
-		if asErr.As(&ue) {
+		if asErr.As(&ue) && ue != nil {
 			recordURLErrorURL(ue, seen, out)
+			asNested = ue.Err
 		}
 	}
 	if inner := errors.Unwrap(err); inner != nil {
@@ -1242,9 +1247,21 @@ func collectURLErrorStrings(err error, depth int, remaining *int, seen map[strin
 	}
 	if multi, ok := any(err).(interface{ Unwrap() []error }); ok {
 		for _, child := range multi.Unwrap() {
+			if *remaining <= 0 {
+				break
+			}
 			collectURLErrorStrings(child, depth+1, remaining, seen, out)
 		}
+		return
 	}
+	if asNested != nil {
+		collectURLErrorStrings(asNested, depth+1, remaining, seen, out)
+	}
+}
+
+type urlReplacement struct {
+	orig  string
+	clean string
 }
 
 func replaceURLErrorStrings(clean string, err error) string {
@@ -1255,19 +1272,29 @@ func replaceURLErrorStrings(clean string, err error) string {
 	if len(urls) == 0 {
 		return clean
 	}
-	// Replace longest URLs first so shorter prefixes do not disrupt matching longer URLs.
-	slices.SortFunc(urls, func(a, b string) int {
-		return cmp.Compare(len(b), len(a))
-	})
+	items := make([]urlReplacement, 0, len(urls)*2)
 	for _, rawURL := range urls {
 		cleanURL := dcpConfig.SanitizeURLCredentials(rawURL)
 		if cleanURL == rawURL {
 			continue
 		}
-		clean = strings.ReplaceAll(clean, strconv.Quote(rawURL), strconv.Quote(cleanURL))
-		clean = strings.ReplaceAll(clean, rawURL, cleanURL)
+		items = append(items,
+			urlReplacement{orig: strconv.Quote(rawURL), clean: strconv.Quote(cleanURL)},
+			urlReplacement{orig: rawURL, clean: cleanURL},
+		)
 	}
-	return clean
+	if len(items) == 0 {
+		return clean
+	}
+	// Single-pass longest-first replacement prevents prefix interference and double-expansion.
+	slices.SortFunc(items, func(a, b urlReplacement) int {
+		return cmp.Compare(len(b.orig), len(a.orig))
+	})
+	pairs := make([]string, 0, len(items)*2)
+	for _, it := range items {
+		pairs = append(pairs, it.orig, it.clean)
+	}
+	return strings.NewReplacer(pairs...).Replace(clean)
 }
 
 func sanitizeError(err error) error {

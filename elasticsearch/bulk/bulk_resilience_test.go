@@ -840,6 +840,141 @@ func TestBulk_NonShutdownContextCanceledTreatedAsFailureAndMultiClusterPanicPrio
 	}
 }
 
+func TestBulk_MultiClusterErrorPriorityAndAddActionsSyncCanceledGate(t *testing.T) {
+	// Nil Bulk SetForceCommit is a safe no-op.
+	var nilBulk *Bulk
+	nilBulk.SetForceCommit(true)
+
+	// Multi-cluster with SinkResponseHandler: if cluster B returns HTTP 400 first and
+	// cluster A returns errShutdownCanceled second, bulkRequestMultiCluster must return
+	// errShutdownCanceled so OnAfterBulk, Ack, and Commit are all skipped.
+	bDone := make(chan struct{})
+	stClusterB := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		defer close(bDone)
+		return jsonResp(http.StatusBadRequest, `{"error":"bad-b"}`), nil
+	}}
+	stClusterA := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		<-bDone
+		time.Sleep(10 * time.Millisecond)
+		return nil, context.Canceled
+	}}
+	mcCfg := func() *config.Config {
+		return &config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+			Clusters: map[string]config.Elasticsearch{
+				"secondary": {
+					Urls:                   []string{"http://es2:9200"},
+					CollectionIndexMapping: map[string]string{"_default": "idx"},
+				},
+			},
+		}}
+	}
+	var afterCalled, ackCalled, commitCalled atomic.Int32
+	rec := &afterTrackingHandler{onAfter: func() { afterCalled.Add(1) }}
+	bMCH, err := NewBulk(mcCfg(), func() { commitCalled.Add(1) }, map[string]*client.Client{
+		"":          esClientWithTransport(t, stClusterA),
+		"secondary": esClientWithTransport(t, stClusterB),
+	}, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bMCH.Close()
+	bMCH.SetStopping(true)
+	bMCH.ProcessBatch(2, func(i int) (time.Time, string, []document.ESActionDocument) {
+		if i == 0 {
+			return time.Now(), "_default", []document.ESActionDocument{
+				document.NewIndexAction([]byte("a1"), []byte(`{}`), nil),
+			}
+		}
+		a := document.NewIndexAction([]byte("b1"), []byte(`{}`), nil)
+		a.ClusterKey = "secondary"
+		return time.Now(), "_default", []document.ESActionDocument{a}
+	}, func() { ackCalled.Add(1) }, func() { commitCalled.Add(1) })
+	if afterCalled.Load() != 0 || ackCalled.Load() != 0 || commitCalled.Load() != 0 || !bMCH.syncCanceled.Load() {
+		t.Fatalf(
+			"expected canceled multi-cluster partition to skip after/ack/commit, got after=%d ack=%d commit=%d canceled=%t",
+			afterCalled.Load(), ackCalled.Load(), commitCalled.Load(), bMCH.syncCanceled.Load(),
+		)
+	}
+
+	// Multi-cluster without handler: if cluster A cancels first and cluster B returns HTTP 400
+	// second, the non-cancellation error must be preserved (not masked by errShutdownCanceled).
+	aDone := make(chan struct{})
+	stCancelFirst := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		defer close(aDone)
+		return nil, context.Canceled
+	}}
+	st400Second := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		<-aDone
+		time.Sleep(10 * time.Millisecond)
+		return jsonResp(http.StatusBadRequest, `{"error":"real-err"}`), nil
+	}}
+	bMCNoH, err := NewBulk(mcCfg(), nil, map[string]*client.Client{
+		"":          esClientWithTransport(t, stCancelFirst),
+		"secondary": esClientWithTransport(t, st400Second),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bMCNoH.Close()
+	bMCNoH.SetStopping(true)
+	bMCNoH.ProcessBatch(2, func(i int) (time.Time, string, []document.ESActionDocument) {
+		if i == 0 {
+			return time.Now(), "_default", []document.ESActionDocument{
+				document.NewIndexAction([]byte("a2"), []byte(`{}`), nil),
+			}
+		}
+		a := document.NewIndexAction([]byte("b2"), []byte(`{}`), nil)
+		a.ClusterKey = "secondary"
+		return time.Now(), "_default", []document.ESActionDocument{a}
+	}, nil, nil)
+	if bMCNoH.DrainErr() == nil {
+		t.Fatal("expected non-cancellation error from cluster B latched even when cluster A canceled first")
+	}
+
+	// Direct AddActions / flushMessages must NOT ack or commit subsequent calls after syncCanceled.
+	var callNum atomic.Int32
+	stCancelThenOK := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		if callNum.Add(1) == 1 {
+			return nil, context.Canceled
+		}
+		return jsonResp(http.StatusOK, `{"errors":false,"items":[{"index":{"_id":"2","status":201}}]}`), nil
+	}}
+	var aaAck1, aaAck2, aaCommit atomic.Int32
+	bAA, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         1,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		func() { aaCommit.Add(1) },
+		map[string]*client.Client{"": esClientWithTransport(t, stCancelThenOK)},
+		&recordingHandler{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bAA.Close()
+	bAA.SetStopping(true)
+	bAA.AddActions(&models.ListenerContext{Ack: func() { aaAck1.Add(1) }}, time.Now(), []document.ESActionDocument{
+		document.NewIndexAction([]byte("1"), []byte(`{}`), nil),
+	}, "_default", true)
+	bAA.AddActions(&models.ListenerContext{Ack: func() { aaAck2.Add(1) }}, time.Now(), nil, "_default", true)
+	bAA.flushMessages()
+	if aaAck1.Load() != 0 || aaAck2.Load() != 0 || aaCommit.Load() != 0 {
+		t.Fatalf("AddActions/flushMessages acked past syncCanceled: ack1=%d ack2=%d commit=%d",
+			aaAck1.Load(), aaAck2.Load(), aaCommit.Load())
+	}
+}
+
 type afterTrackingHandler struct {
 	recordingHandler
 	onAfter func()

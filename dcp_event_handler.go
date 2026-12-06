@@ -23,7 +23,7 @@ func (h *DcpEventHandler) drainAndCommitRebalance() {
 		return
 	}
 	if fatal := h.bulk.DrainErr(); fatal != nil {
-		if !h.bulk.IsClosed() && !h.bulk.IsStopping() && !isContextCanceledPanic(fatal) {
+		if !h.bulk.IsClosed() && !h.bulk.IsStopping() {
 			if taken := h.bulk.TakeFatalErr(); taken != nil {
 				panic(taken)
 			}

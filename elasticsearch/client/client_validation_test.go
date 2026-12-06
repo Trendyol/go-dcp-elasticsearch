@@ -255,6 +255,28 @@ func TestClient_TLSMinVersionAndPartialMTLS(t *testing.T) {
 	if _, err := buildTLSConfig(&config.TLS{CaCert: mixedPreamble}); err != nil {
 		t.Fatalf("expected OpenSSL preamble + # commented cert accepted, got %v", err)
 	}
+	// Benign header/divider lines containing "---" and substrings "end"/"begin" must be accepted.
+	for name, header := range map[string]string{
+		"trendyol_divider": "--- Trendyol Internal CA ---\n",
+		"backend_divider":  "--- Backend Root CA ---\n",
+		"vendor_divider":   "--- Vendor CA ---\n",
+		"extended_subject": "Subject: CN = ACME --- Extended Root CA\n",
+	} {
+		bundle := append([]byte(header), validPEM...)
+		if _, err := buildTLSConfig(&config.TLS{CaCert: bundle}); err != nil {
+			t.Fatalf("expected benign preamble %s accepted, got %v", name, err)
+		}
+	}
+	// Loose malformed PEM marker lines remain rejected.
+	for name, badHeader := range map[string]string{
+		"spaced_begin": "--- BEGIN CERT ---\nAAAA\n--- END CERT ---\n",
+		"prefixed_end": "note -----END CERTIFICATE-----\n",
+	} {
+		bundle := append([]byte(badHeader), validPEM...)
+		if _, err := buildTLSConfig(&config.TLS{CaCert: bundle}); err == nil {
+			t.Fatalf("expected malformed marker %s rejected", name)
+		}
+	}
 }
 
 func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
@@ -792,9 +814,31 @@ func TestSanitizeError_StructuredURLErrorOrderingAndEdgeCases(t *testing.T) {
 		})
 	}
 
-	// Typed-nil *url.Error returned via custom As must not panic.
+	// Typed-nil *url.Error (both direct wrapped and returned via custom As) must not panic.
 	nilAs := &customAsURLError{prefix: "nil", target: nil}
 	_ = replaceURLErrorStrings("nil: <nil>", nilAs)
+	var typedNil *url.Error
+	_ = replaceURLErrorStrings("wrapped nil", errors.Join(typedNil, errors.New("other")))
+
+	// Single-pass replacement avoids double-expanding when rawURL is a prefix of cleanURL.
+	starErr := &url.Error{Op: "Get", URL: "http://host:9200?token=*", Err: errors.New("fail")}
+	if got := sanitizeError(starErr).Error(); got != `Get "http://host:9200?token=*****": fail` {
+		t.Fatalf("unexpected single-pass star redaction: %q", got)
+	}
+
+	// Custom As wrapper without Unwrap still traverses nested *url.Error in ue.Err.
+	nestedAs := &customAsURLError{
+		prefix: "outer",
+		target: &url.Error{
+			Op:  "Post",
+			URL: "http://host:9200/ok",
+			Err: &url.Error{Op: "Get", URL: "http://u:innerAsPw@proxy:3128/a b?token=innerAsTok", Err: errors.New("eof")},
+		},
+	}
+	nestedSafe := sanitizeError(nestedAs).Error()
+	if strings.Contains(nestedSafe, "innerAsPw") || strings.Contains(nestedSafe, "innerAsTok") {
+		t.Fatalf("nested *url.Error inside custom As leaked secret: %q", nestedSafe)
+	}
 
 	// Cyclic Unwrap() chain must terminate cleanly without stack overflow.
 	cyc := &cyclicWrapError{}

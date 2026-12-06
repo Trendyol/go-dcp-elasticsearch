@@ -241,6 +241,28 @@ func findLastAuthorityAt(text string, from int) int {
 	return lastAt
 }
 
+func trimURLTokenEnd(text string, minEnd, end int) int {
+	tokenEnd := end
+	// Preserve an unescaped trailing backslash before '"' in %q-formatted Go error strings.
+	if tokenEnd > minEnd && end < len(text) && text[end] == '"' {
+		backslashes := 0
+		for i := tokenEnd - 1; i >= minEnd && text[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 1 {
+			tokenEnd--
+		}
+	}
+	for tokenEnd > minEnd {
+		last := text[tokenEnd-1]
+		if last != ':' && last != '.' && last != ';' {
+			break
+		}
+		tokenEnd--
+	}
+	return tokenEnd
+}
+
 func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end int, ok bool) {
 	start, ok = findURLSchemeStart(text, minStart, sep)
 	if !ok {
@@ -253,6 +275,13 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 		c := text[end]
 		if isHardURLStopByte(c) {
 			break
+		}
+		if c == ':' && end+2 < len(text) && text[end+1] == '/' && text[end+2] == '/' {
+			// Reset cached authority lookahead after crossing an embedded scheme separator
+			// so userinfo sub-delims in nested URLs stay attached while keeping O(N) scan.
+			lastAt = -2
+			end += 3
+			continue
 		}
 		if isSoftURLStopByte(c) {
 			if lastAt == -2 {
@@ -272,25 +301,7 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 		}
 		end++
 	}
-	tokenEnd = end
-	// Preserve an unescaped trailing backslash before '"' in %q-formatted Go error strings.
-	if tokenEnd > sep+3 && end < len(text) && text[end] == '"' {
-		backslashes := 0
-		for i := tokenEnd - 1; i >= sep+3 && text[i] == '\\'; i-- {
-			backslashes++
-		}
-		if backslashes%2 == 1 {
-			tokenEnd--
-		}
-	}
-	for tokenEnd > sep+3 {
-		last := text[tokenEnd-1]
-		if last != ':' && last != '.' && last != ';' {
-			break
-		}
-		tokenEnd--
-	}
-	return start, tokenEnd, end, true
+	return start, trimURLTokenEnd(text, sep+3, end), end, true
 }
 
 // SanitizeURLCredentialsInText scans free-form text (such as error messages or logs)

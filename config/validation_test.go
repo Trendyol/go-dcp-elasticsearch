@@ -172,6 +172,20 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("SanitizeURLCredentialsInText exceeded linear budget on soft-stop run: %v", elapsed)
 	}
+	// Embedded URL inside query string with sub-delim commas in both outer and inner userinfo.
+	nested := "http://u,1:p1@h1/foo?next=http://u2:p,2@h2&token=secret"
+	gotNested := SanitizeURLCredentialsInText(nested)
+	for _, leak := range []string{"u,1", "p1", "u2", "p,2", "secret"} {
+		if strings.Contains(gotNested, leak) {
+			t.Fatalf("nested URL leaked %q: %q", leak, gotNested)
+		}
+	}
+	// Comma-separated URLs where the first also contains a comma in its password still split cleanly.
+	pair := "https://a,1:pw1@es1:9200,https://b:pw2@es2:9200"
+	gotPair := SanitizeURLCredentialsInText(pair)
+	if gotPair != "https://*****@es1:9200,https://*****@es2:9200" {
+		t.Fatalf("unexpected comma-separated URL redaction: %q", gotPair)
+	}
 }
 
 func TestConfig_CloneAndRetrySliceIsolation(t *testing.T) {

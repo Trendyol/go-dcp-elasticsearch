@@ -307,6 +307,10 @@ func (b *Bulk) takeSyncFatal() any {
 	return sf
 }
 
+func (b *Bulk) isSyncHalted() bool {
+	return b.isClosed() || b.syncCanceled.Load() || b.peekSyncFatal() != nil
+}
+
 func (b *Bulk) hasFatalErr() bool {
 	if b.peekSyncFatal() != nil {
 		return true
@@ -467,6 +471,9 @@ func (b *Bulk) StartCommitLoop() {
 // SetForceCommit toggles immediate checkpoint commits after each flushed batch
 // (used during graceful shutdown and rebalance stop transitions).
 func (b *Bulk) SetForceCommit(force bool) {
+	if b == nil {
+		return
+	}
 	b.forceCommit.Store(force)
 }
 
@@ -679,8 +686,16 @@ func (b *Bulk) AddActions(
 	collectionName string,
 	isLastChunk bool,
 ) {
-	if b.isClosed() {
+	if b.isClosed() || b.syncCanceled.Load() {
 		return
+	}
+	if b.peekSyncFatal() != nil {
+		if b.isStopping() || b.isClosed() {
+			return
+		}
+		if sf := b.takeSyncFatal(); sf != nil {
+			panic(sf)
+		}
 	}
 	shouldFlush, added := b.addActionsUnderLock(ctx, eventTime, actions, collectionName, isLastChunk)
 	if !added {
@@ -702,7 +717,7 @@ func (b *Bulk) addActionsUnderLock(
 ) (shouldFlush, added bool) {
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
-	if b.isClosed() {
+	if b.isSyncHalted() {
 		return false, false
 	}
 	if b.isDcpRebalancing {
@@ -723,10 +738,7 @@ func (b *Bulk) addActionsUnderLock(
 			prevLen = len(b.batch[prevIdx].Bytes)
 		}
 		if b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
-			if !b.flushLocked() {
-				return false, false
-			}
-			if b.isClosed() {
+			if !b.flushLocked() || b.isSyncHalted() {
 				return false, false
 			}
 		}
@@ -735,10 +747,7 @@ func (b *Bulk) addActionsUnderLock(
 		}
 		b.appendSingleActionLocked(action, scratch)
 		if i < len(actions)-1 && b.shouldFlushLocked() {
-			if !b.flushLocked() {
-				return false, false
-			}
-			if b.isClosed() {
+			if !b.flushLocked() || b.isSyncHalted() {
 				return false, false
 			}
 		}
@@ -1050,7 +1059,7 @@ func (b *Bulk) enqueueSlotActions(
 func (b *Bulk) flushPendingUnderLock() bool {
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
-	if b.isClosed() {
+	if b.isSyncHalted() {
 		return false
 	}
 	if len(b.batch) > 0 {
@@ -1062,7 +1071,7 @@ func (b *Bulk) flushPendingUnderLock() bool {
 func (b *Bulk) enqueueBatchActions(eventTime time.Time, collectionName string, actions []document.ESActionDocument) bool {
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
-	if b.isClosed() {
+	if b.isSyncHalted() {
 		return false
 	}
 
@@ -1080,7 +1089,7 @@ func (b *Bulk) enqueueBatchActions(eventTime time.Time, collectionName string, a
 			prevLen = len(b.batch[prevIdx].Bytes)
 		}
 		if b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
-			if !b.flushLocked() || b.isClosed() {
+			if !b.flushLocked() || b.isSyncHalted() {
 				return false
 			}
 		}
@@ -1422,6 +1431,12 @@ func (b *Bulk) flushMessages() {
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
 	if b.isDcpRebalancing {
+		return
+	}
+	if b.isSyncHalted() {
+		if b.syncCanceled.Load() || b.peekSyncFatal() != nil {
+			b.resetBatchLocked()
+		}
 		return
 	}
 	flushed := false
@@ -2221,6 +2236,50 @@ func (b *Bulk) sendBatch(items []*dcpElasticsearch.BatchItem, size, byteSize int
 	return b.bulkRequestMultiCluster(items)
 }
 
+type multiClusterResult struct {
+	firstPanic        any
+	firstNonCancelErr error
+	mu                sync.Mutex
+	anyCanceled       bool
+}
+
+func (r *multiClusterResult) recordPanic(b *Bulk, p any) {
+	r.mu.Lock()
+	if r.firstPanic == nil || (b.isShutdownPanicVal(r.firstPanic) && !b.isShutdownPanicVal(p)) {
+		r.firstPanic = p
+	}
+	r.mu.Unlock()
+}
+
+func (r *multiClusterResult) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	r.mu.Lock()
+	if errors.Is(err, errShutdownCanceled) {
+		r.anyCanceled = true
+	} else if r.firstNonCancelErr == nil {
+		r.firstNonCancelErr = err
+	}
+	r.mu.Unlock()
+}
+
+func (r *multiClusterResult) resolve(hasHandler bool) error {
+	if r.firstPanic != nil {
+		panic(r.firstPanic)
+	}
+	// Preserve real errors when no SinkResponseHandler is registered so callers fail stop;
+	// when a handler already finalized other clusters' errors, propagate shutdown cancellation
+	// so unwritten canceled partitions are never acknowledged or committed.
+	if !hasHandler && r.firstNonCancelErr != nil {
+		return r.firstNonCancelErr
+	}
+	if r.anyCanceled {
+		return errShutdownCanceled
+	}
+	return r.firstNonCancelErr
+}
+
 func (b *Bulk) bulkRequestMultiCluster(items []*dcpElasticsearch.BatchItem) error {
 	byCluster := make(map[string][]*dcpElasticsearch.BatchItem, len(b.esClients))
 	for _, item := range items {
@@ -2246,35 +2305,25 @@ func (b *Bulk) bulkRequestMultiCluster(items []*dcpElasticsearch.BatchItem) erro
 		}
 	}
 
-	var (
-		panicMu    sync.Mutex
-		firstPanic any
-	)
+	var res multiClusterResult
 	eg, _ := errgroup.WithContext(context.Background())
 	for _, ck := range clusterKeys {
 		partition := byCluster[ck]
 		esClient := b.esClients[ck]
 		esSettings := b.elasticsearchSettingsForCluster(ck)
 
-		eg.Go(func() (err error) {
+		eg.Go(func() error {
 			defer func() {
 				if r := recover(); r != nil {
-					panicMu.Lock()
-					if firstPanic == nil || (b.isShutdownPanicVal(firstPanic) && !b.isShutdownPanicVal(r)) {
-						firstPanic = r
-					}
-					panicMu.Unlock()
-					err = errBulkRequestPanicked
+					res.recordPanic(b, r)
 				}
 			}()
-			return b.bulkRequestPartitionForCluster(ck, partition, esClient, esSettings)
+			res.recordErr(b.bulkRequestPartitionForCluster(ck, partition, esClient, esSettings))
+			return nil
 		})
 	}
-	err := eg.Wait()
-	if firstPanic != nil {
-		panic(firstPanic)
-	}
-	return err
+	_ = eg.Wait()
+	return res.resolve(b.sinkResponseHandler != nil)
 }
 
 func (b *Bulk) bulkRequestPartition(

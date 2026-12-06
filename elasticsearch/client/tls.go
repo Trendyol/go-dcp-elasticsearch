@@ -67,6 +67,25 @@ func trimPEMLeadingCommentsAndSpace(data []byte) []byte {
 	}
 }
 
+func hasMalformedPEMMarker(trimmed []byte) bool {
+	upper := bytes.ToUpper(trimmed)
+	for i := 0; i < len(upper); {
+		rel := bytes.Index(upper[i:], pemDashRun)
+		if rel < 0 {
+			return false
+		}
+		j := i + rel + len(pemDashRun)
+		for j < len(upper) && (upper[j] == '-' || upper[j] == ' ' || upper[j] == '\t') {
+			j++
+		}
+		if bytes.HasPrefix(upper[j:], pemBeginWord) || bytes.HasPrefix(upper[j:], pemEndWord) {
+			return true
+		}
+		i = j
+	}
+	return false
+}
+
 func hasMalformedPEMPrefix(prefix []byte) bool {
 	for len(prefix) > 0 {
 		var line []byte
@@ -81,11 +100,8 @@ func hasMalformedPEMPrefix(prefix []byte) bool {
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
-		if bytes.Contains(trimmed, pemDashRun) {
-			upper := bytes.ToUpper(trimmed)
-			if bytes.Contains(upper, pemBeginWord) || bytes.Contains(upper, pemEndWord) {
-				return true
-			}
+		if hasMalformedPEMMarker(trimmed) {
+			return true
 		}
 	}
 	return false
