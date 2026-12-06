@@ -72,6 +72,24 @@ type connector struct {
 	closing              bool
 }
 
+func (c *connector) runCommitLoopWhenReady(stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
+	if readyCh := c.dcp.WaitUntilReady(); readyCh != nil {
+		select {
+		case <-readyCh:
+		case <-stopCh:
+			return
+		}
+	}
+	c.stateMu.Lock()
+	isClosing := c.closing
+	c.stateMu.Unlock()
+	if isClosing {
+		return
+	}
+	c.bulk.StartCommitLoop()
+}
+
 func (c *connector) Start() {
 	if c == nil || c.dcp == nil {
 		return
@@ -90,26 +108,12 @@ func (c *connector) Start() {
 		*c.config.Elasticsearch.BatchCommitTickerDuration > 0 {
 		doneCh = make(chan struct{})
 		c.commitDoneCh = doneCh
-		readyCh := c.dcp.WaitUntilReady()
-		go func() {
-			defer close(doneCh)
-			if readyCh != nil {
-				select {
-				case <-readyCh:
-				case <-stopCh:
-					return
-				}
-			}
-			c.stateMu.Lock()
-			isClosing := c.closing
-			c.stateMu.Unlock()
-			if isClosing {
-				return
-			}
-			c.bulk.StartCommitLoop()
-		}()
 	}
 	c.stateMu.Unlock()
+
+	if doneCh != nil {
+		go c.runCommitLoopWhenReady(stopCh, doneCh)
+	}
 
 	c.tracerComponent.Store(tracing.NewTracerComponent())
 	defer func() {

@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -543,7 +542,7 @@ func jitteredDiscoveryDelay(interval time.Duration) time.Duration {
 	if maxJitter <= 0 {
 		return interval
 	}
-	return interval + time.Duration(rand.Int64N(int64(maxJitter)+1)) //nolint:gosec // Non-cryptographic jitter for discovery scheduling.
+	return interval + randomDurationUpTo(maxJitter)
 }
 
 func (c *Client) startDiscoveryLoop(interval time.Duration) {

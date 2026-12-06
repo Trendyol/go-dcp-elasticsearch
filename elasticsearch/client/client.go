@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -715,7 +716,7 @@ func (c *Client) waitRetryBackoff(ctx context.Context, attempt, poolCount int) e
 	if backoff > defaultClientRetryMax {
 		backoff = defaultClientRetryMax
 	}
-	delay := time.Duration(rand.Int64N(int64(backoff) + 1)) //nolint:gosec // Non-cryptographic retry jitter.
+	delay := randomDurationUpTo(backoff)
 	if delay <= 0 {
 		return c.checkCanceled(ctx)
 	}
@@ -729,6 +730,17 @@ func (c *Client) waitRetryBackoff(ctx context.Context, attempt, poolCount int) e
 	case <-timer.C:
 		return nil
 	}
+}
+
+func randomDurationUpTo(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return limit / 2
+	}
+	return time.Duration(binary.LittleEndian.Uint64(buf[:]) % (uint64(limit) + 1))
 }
 
 func (c *Client) checkCanceled(ctx context.Context) error {

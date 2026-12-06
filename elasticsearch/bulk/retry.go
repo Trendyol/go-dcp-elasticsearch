@@ -1,9 +1,10 @@
 package bulk
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
-	"math/rand/v2"
 	"net"
 	"time"
 
@@ -46,6 +47,17 @@ func isRetryableTransportErr(err error) bool {
 	return errors.As(err, &netErr)
 }
 
+func randomDurationUpTo(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return limit / 2
+	}
+	return time.Duration(binary.LittleEndian.Uint64(buf[:]) % (uint64(limit) + 1))
+}
+
 // backoffDuration returns the wait before the given retry attempt (1-based)
 // using exponential growth capped at maxInterval, with full jitter to avoid
 // thundering herds across pods.
@@ -72,5 +84,5 @@ func backoffDuration(attempt int, initial, maxInterval time.Duration) time.Durat
 	}
 
 	// Full jitter: sleep a random duration in [0, backoff] without int64 overflow even at math.MaxInt64.
-	return time.Duration(rand.Uint64N(uint64(backoff) + 1)) //nolint:gosec // Non-cryptographic jitter for retry backoff.
+	return randomDurationUpTo(backoff)
 }
