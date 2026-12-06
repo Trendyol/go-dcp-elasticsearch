@@ -10,7 +10,7 @@ import (
 	dcpConfig "github.com/Trendyol/go-dcp/config"
 )
 
-// Route mutations to a named cluster when CollectionName matches; otherwise use the default cluster.
+// Route events to a named cluster when CollectionName matches; otherwise use the default cluster.
 func mapper(event couchbase.Event) []document.ESActionDocument {
 	if event.IsMutated {
 		doc := document.NewIndexAction(event.Key, event.Value, nil)
@@ -56,10 +56,11 @@ func main() {
 			},
 		},
 		Dcp: dcpConfig.Dcp{
-			Username:   "user",
-			Password:   "password",
-			BucketName: "dcp-test",
-			Hosts:      []string{"localhost:8091"},
+			Username:        "user",
+			Password:        "password",
+			BucketName:      "dcp-test",
+			CollectionNames: []string{"_default", "orders"},
+			Hosts:           []string{"localhost:8091"},
 			Dcp: dcpConfig.ExternalDcp{
 				Group: dcpConfig.DCPGroup{
 					Name: "groupName",

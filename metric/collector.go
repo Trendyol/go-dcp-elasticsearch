@@ -1,8 +1,11 @@
 package metric
 
 import (
+	"math"
+
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/bulk"
 	"github.com/Trendyol/go-dcp/helpers"
+	"github.com/Trendyol/go-dcp/logger"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -10,124 +13,178 @@ type Collector struct {
 	bulk *bulk.Bulk
 
 	processLatency            *prometheus.Desc
+	processLatencySeconds     *prometheus.Desc
 	bulkRequestProcessLatency *prometheus.Desc
+	bulkRequestDuration       *prometheus.Desc
 	bulkRequestSize           *prometheus.Desc
 	bulkRequestByteSize       *prometheus.Desc
+	bulkRequestTotal          *prometheus.Desc
+	bulkRetryTotal            *prometheus.Desc
+	bulkInFlight              *prometheus.Desc
 	actionCounter             *prometheus.Desc
+	actionSkippedTotal        *prometheus.Desc
 }
 
 func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
-	prometheus.DescribeByCollect(s, ch)
+	if s == nil {
+		return
+	}
+	descs := []*prometheus.Desc{
+		s.processLatency,
+		s.processLatencySeconds,
+		s.bulkRequestProcessLatency,
+		s.bulkRequestDuration,
+		s.bulkRequestSize,
+		s.bulkRequestByteSize,
+		s.bulkRequestTotal,
+		s.bulkRetryTotal,
+		s.bulkInFlight,
+		s.actionCounter,
+		s.actionSkippedTotal,
+	}
+	for _, d := range descs {
+		if d != nil {
+			ch <- d
+		}
+	}
+}
+
+func emitConstMetric(
+	ch chan<- prometheus.Metric,
+	desc *prometheus.Desc,
+	valueType prometheus.ValueType,
+	val float64,
+	labels ...string,
+) {
+	if desc == nil {
+		return
+	}
+	if valueType == prometheus.CounterValue && val < 0 {
+		logger.Log.Warn("skipping negative prometheus counter metric", "desc", desc.String(), "value", val)
+		return
+	}
+	m, err := prometheus.NewConstMetric(desc, valueType, val, labels...)
+	if err != nil {
+		logger.Log.Warn("failed to create prometheus metric", "error", err)
+		return
+	}
+	ch <- m
+}
+
+func emitConstHistogram(ch chan<- prometheus.Metric, desc *prometheus.Desc, snap bulk.HistogramSnapshot) {
+	if desc == nil {
+		return
+	}
+	if math.IsNaN(snap.Sum) || math.IsInf(snap.Sum, 0) || snap.Sum < 0 {
+		logger.Log.Warn("skipping invalid prometheus histogram sum", "desc", desc.String(), "sum", snap.Sum)
+		return
+	}
+	m, err := prometheus.NewConstHistogram(desc, snap.Count, snap.Sum, snap.Buckets)
+	if err != nil {
+		logger.Log.Warn("failed to create prometheus histogram", "error", err)
+		return
+	}
+	ch <- m
 }
 
 func (s *Collector) Collect(ch chan<- prometheus.Metric) {
-	s.bulk.LockMetrics()
-	defer s.bulk.UnlockMetrics()
-
-	bulkMetric := s.bulk.GetMetric()
-
-	ch <- prometheus.MustNewConstMetric(
-		s.processLatency,
-		prometheus.GaugeValue,
-		float64(bulkMetric.ProcessLatencyMs),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.bulkRequestProcessLatency,
-		prometheus.GaugeValue,
-		float64(bulkMetric.BulkRequestProcessLatencyMs),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.bulkRequestSize,
-		prometheus.GaugeValue,
-		float64(bulkMetric.BulkRequestSize),
-		[]string{}...,
-	)
-
-	ch <- prometheus.MustNewConstMetric(
-		s.bulkRequestByteSize,
-		prometheus.GaugeValue,
-		float64(bulkMetric.BulkRequestByteSize),
-		[]string{}...,
-	)
-
-	for indexName, count := range bulkMetric.IndexingSuccessActionCounter {
-		ch <- prometheus.MustNewConstMetric(
-			s.actionCounter,
-			prometheus.CounterValue,
-			float64(count),
-			"index", "success", indexName,
-		)
+	if s == nil || s.bulk == nil {
+		return
 	}
 
-	for indexName, count := range bulkMetric.IndexingErrorActionCounter {
-		ch <- prometheus.MustNewConstMetric(
-			s.actionCounter,
-			prometheus.CounterValue,
-			float64(count),
-			"index", "error", indexName,
-		)
+	snap := s.bulk.SnapshotMetrics()
+
+	emitConstMetric(ch, s.processLatency, prometheus.GaugeValue, float64(snap.ProcessLatencyMs))
+	emitConstHistogram(ch, s.processLatencySeconds, snap.ProcessLatencyHistogram)
+	emitConstMetric(ch, s.bulkRequestProcessLatency, prometheus.GaugeValue, float64(snap.BulkRequestProcessLatencyMs))
+	emitConstHistogram(ch, s.bulkRequestDuration, snap.BulkRequestDurationHistogram)
+	emitConstMetric(ch, s.bulkRequestSize, prometheus.GaugeValue, float64(snap.BulkRequestSize))
+	emitConstMetric(ch, s.bulkRequestByteSize, prometheus.GaugeValue, float64(snap.BulkRequestByteSize))
+	emitConstMetric(ch, s.bulkInFlight, prometheus.GaugeValue, float64(snap.BulkInFlight))
+	emitConstMetric(ch, s.actionSkippedTotal, prometheus.CounterValue, float64(snap.ActionSkippedTotal))
+
+	emitConstMetric(ch, s.bulkRetryTotal, prometheus.CounterValue, float64(snap.RetryTransportTotal), "transport")
+	emitConstMetric(ch, s.bulkRetryTotal, prometheus.CounterValue, float64(snap.RetryStatusTotal), "status")
+	emitConstMetric(ch, s.bulkRetryTotal, prometheus.CounterValue, float64(snap.RetryItemStatusTotal), "item_status")
+
+	for _, cr := range snap.ClusterRequests {
+		emitConstMetric(ch, s.bulkRequestTotal, prometheus.CounterValue, float64(cr.Success), cr.Cluster, "success")
+		emitConstMetric(ch, s.bulkRequestTotal, prometheus.CounterValue, float64(cr.Error), cr.Cluster, "error")
 	}
 
-	for indexName, count := range bulkMetric.DeletionSuccessActionCounter {
-		ch <- prometheus.MustNewConstMetric(
-			s.actionCounter,
-			prometheus.CounterValue,
-			float64(count),
-			"delete", "success", indexName,
-		)
+	for _, a := range snap.Actions {
+		emitConstMetric(ch, s.actionCounter, prometheus.CounterValue, float64(a.Count), a.ActionType, a.Result, a.IndexName)
 	}
+}
 
-	for indexName, count := range bulkMetric.DeletionErrorActionCounter {
-		ch <- prometheus.MustNewConstMetric(
-			s.actionCounter,
-			prometheus.CounterValue,
-			float64(count),
-			"delete", "error", indexName,
-		)
+func newDesc(subsystem, name, help string, labels ...string) *prometheus.Desc {
+	if labels == nil {
+		labels = []string{}
 	}
+	return prometheus.NewDesc(prometheus.BuildFQName(helpers.Name, subsystem, name), help, labels, nil)
 }
 
 func NewMetricCollector(bulk *bulk.Bulk) *Collector {
 	return &Collector{
 		bulk: bulk,
 
-		processLatency: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "elasticsearch_connector_latency_ms", "current"),
-			"Elasticsearch connector latency ms",
-			[]string{},
-			nil,
+		processLatency: newDesc(
+			"elasticsearch_connector_latency_ms",
+			"current",
+			"Latest end-to-end connector latency from Couchbase event time to Elasticsearch bulk completion in milliseconds.",
 		),
-
-		bulkRequestProcessLatency: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "elasticsearch_connector_bulk_request_process_latency_ms", "current"),
-			"Elasticsearch connector bulk request process latency ms",
-			[]string{},
-			nil,
+		processLatencySeconds: newDesc(
+			"elasticsearch_connector_latency",
+			"seconds",
+			"Histogram of end-to-end connector latency from Couchbase event time to Elasticsearch bulk completion in seconds.",
 		),
-
-		bulkRequestSize: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "elasticsearch_connector_bulk_request_size", "current"),
-			"Elasticsearch connector bulk request size",
-			[]string{},
-			nil,
+		bulkRequestProcessLatency: newDesc(
+			"elasticsearch_connector_bulk_request_process_latency_ms",
+			"current",
+			"Duration of the latest Elasticsearch bulk flush in milliseconds.",
 		),
-
-		bulkRequestByteSize: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "elasticsearch_connector_bulk_request_byte_size", "current"),
-			"Elasticsearch connector bulk request byte size",
-			[]string{},
-			nil,
+		bulkRequestDuration: newDesc(
+			"elasticsearch_connector_bulk_request_duration",
+			"seconds",
+			"Histogram of Elasticsearch bulk flush duration in seconds.",
 		),
-
-		actionCounter: prometheus.NewDesc(
-			prometheus.BuildFQName(helpers.Name, "elasticsearch_connector_action_total", "current"),
-			"Elasticsearch connector action counter",
-			[]string{"action_type", "result", "index_name"},
-			nil,
+		bulkRequestSize: newDesc(
+			"elasticsearch_connector_bulk_request_size",
+			"current",
+			"Number of non-skipped actions sent in the latest Elasticsearch bulk flush.",
+		),
+		bulkRequestByteSize: newDesc(
+			"elasticsearch_connector_bulk_request_byte_size",
+			"current",
+			"Encoded NDJSON payload size in bytes sent in the latest Elasticsearch bulk flush.",
+		),
+		bulkRequestTotal: newDesc(
+			"elasticsearch_connector_bulk_request",
+			"total",
+			"Total Elasticsearch bulk partition requests completed by cluster and outcome.",
+			"cluster", "result",
+		),
+		bulkRetryTotal: newDesc(
+			"elasticsearch_connector_bulk_retry",
+			"total",
+			"Total Elasticsearch bulk retry attempts scheduled by failure reason.",
+			"reason",
+		),
+		bulkInFlight: newDesc(
+			"elasticsearch_connector_bulk_in_flight",
+			"current",
+			"Current number of Elasticsearch bulk flushes in flight.",
+		),
+		actionCounter: newDesc(
+			"elasticsearch_connector_action_total",
+			"current",
+			"Total Elasticsearch actions processed by action type, result, and target index.",
+			"action_type", "result", "index_name",
+		),
+		actionSkippedTotal: newDesc(
+			"elasticsearch_connector_action_skipped",
+			"total",
+			"Total Elasticsearch actions skipped via BatchItem.MarkSkipped in OnBeforeBulk.",
 		),
 	}
 }

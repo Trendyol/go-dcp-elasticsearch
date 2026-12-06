@@ -10,7 +10,12 @@ import (
 
 func mapper(event couchbase.Event) []document.ESActionDocument {
 	if event.IsMutated {
-		script := []byte(`{"source":"if (ctx._source == null) { ctx._source = params.doc } else { if (ctx._source.counter == null) { ctx._source.counter = 1 } else { ctx._source.counter += params.count } }","lang":"painless","params":{"count":1,"doc":{"counter":1}}}`)
+		script := []byte(
+			`{"source":"if (ctx._source == null) { ctx._source = params.doc } ` +
+				`else { if (ctx._source.counter == null) { ctx._source.counter = 1 } ` +
+				`else { ctx._source.counter += params.count } }",` +
+				`"lang":"painless","params":{"count":1,"doc":{"counter":1}}}`,
+		)
 		e := document.NewScriptUpdateAction(event.Key, script, nil)
 		return []document.ESActionDocument{e}
 	}

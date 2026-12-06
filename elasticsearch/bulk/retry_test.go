@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v7/esapi"
+	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
 	"github.com/valyala/fasthttp"
 )
 
@@ -109,10 +109,22 @@ func Test_parseBulkItemErrors(t *testing.T) {
 			t.Fatalf("second failure = pos %d status %d, want pos 2 status 400", out[1].position, out[1].status)
 		}
 	})
+
+	t.Run("items_before_errors_true", func(t *testing.T) {
+		body := `{"items":[{"index":{"_index":"idx","_id":"1","status":201}},` +
+			`{"index":{"_index":"idx","_id":"2","status":503,"error":{"reason":"busy"}}}],"errors":true}`
+		out, err := parseBulkItemErrors(newResponse(body))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out) != 1 || out[0].position != 1 || out[0].status != 503 || out[0].id != "2" {
+			t.Fatalf("unexpected parsed item errors: %+v", out)
+		}
+	})
 }
 
-func newResponse(body string) *esapi.Response {
-	return &esapi.Response{
+func newResponse(body string) *client.Response {
+	return &client.Response{
 		StatusCode: 200,
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}

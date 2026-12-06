@@ -1,231 +1,264 @@
 # Chapter 4: Config
 
-Welcome back! In the previous chapter, [Chapter 3: Connector](03_connector_.md), we learned that the Connector is the central piece that orchestrates the entire data replication process. It connects to Couchbase, listens for changes, and manages sending those changes to Elasticsearch.
+The **Config** (`config/config.go`) tells the connector how to connect to Couchbase (`go-dcp`) and one or more
+Elasticsearch clusters, how to map Couchbase collections to Elasticsearch indexes, how to batch and commit checkpoints,
+and how to configure retries, TLS, and rejection logging.
 
-But how does the Connector know *where* to connect? How does it know which data from Couchbase should go to which index in Elasticsearch? How does it know how many changes to group together before sending them to Elasticsearch?
+## YAML Example
 
-This is where the **Config** comes in.
-
-## What is the Config?
-
-Think of the **Config** as the **instruction manual** for your Connector. Before you start the Connector, you give it a Config, and this Config contains all the essential settings it needs to operate.
-
-It tells the Connector things like:
-
-*   The network addresses and credentials for your **Couchbase cluster**.
-*   The network addresses and credentials for your **Elasticsearch cluster**.
-*   Which **Bucket**, **Scope**, and **Collection** in Couchbase to listen to.
-*   Crucially, how to **map** documents from specific Couchbase Collections to specific Elasticsearch Indexes.
-*   Performance settings, such as how many documents to batch together before sending to Elasticsearch and how often to send batches.
-*   How to handle errors, like where to log documents that Elasticsearch rejects.
-
-Without a Config, the Connector wouldn't know where to go or what to do!
-
-## The Core Use Case: Telling the Connector Where to Connect and What to Send
-
-The most fundamental use case for the Config is answering these questions:
-
-1.  Where is Couchbase?
-2.  Where is Elasticsearch?
-3.  If a document changes in Couchbase Collection `my_collection`, which Elasticsearch Index should it go into?
-
-The Config file is typically written in YAML format, which is easy for humans to read and write. Let's look at a simplified example of what a `config.yml` might look like, using the example files provided in the project (e.g., `example/simple/config.yml`):
+Top-level fields belong to `go-dcp` (`yaml:",inline"`). Connector-specific fields live under `elasticsearch:`.
 
 ```yaml
-# Couchbase connection details
 hosts:
-  - localhost:8091      # Address of your Couchbase cluster
+  - localhost:8091
 username: user
-password: password
-bucketName: dcp-test     # The Couchbase bucket to replicate from
+password: ${CB_PASSWORD}
+bucketName: dcp-test
 
-# Settings for the underlying go-dcp library
 dcp:
   group:
-    name: groupName      # A name for this connector instance (important if you run multiple)
+    name: groupName
     membership:
       type: static
 
-# Where the connector stores its progress (checkpoints)
 metadata:
   type: couchbase
   config:
-    bucket: checkpoint-bucket-name # A bucket to store checkpoints
+    bucket: checkpoint-bucket-name
     scope: _default
     collection: _default
 
-# *** THIS IS THE ELASTICSEARCH SPECIFIC CONFIG ***
 elasticsearch:
-  # Addresses of your Elasticsearch cluster
   urls:
     - "http://localhost:9200"
-  # Mapping Couchbase Collections to Elasticsearch Indexes
   collectionIndexMapping:
-    _default: indexname # Documents from Couchbase's _default collection go to 'indexname' in ES
-  # Optional: Authentication for Elasticsearch (if needed)
+    _default: indexname
   # username: elastic
-  # password: changeme
+  # password: ${ES_PASSWORD}
 
-  # Performance settings (optional, defaults are applied if not set)
-  # batchSizeLimit: 1000        # Max documents per batch
-  # batchTickerDuration: 10s    # How often to send batches even if not full
-  # batchByteSizeLimit: 10mb    # Max size of a batch in bytes
-  # concurrentRequest: 1        # How many batches to send at the same time
+  # Batching & checkpoint commits (defaults shown)
+  # batchSizeLimit: 1000            # max actions per bulk request (matches CBES `actions`)
+  # batchTickerDuration: 1s
+  # batchByteSizeLimit: 10mb
+  # batchCommitTickerDuration: 5s   # set 0s to commit immediately after every flushed batch
+  # concurrentRequest: 4            # max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`)
+  # compressionEnabled: false
+
+  # Selective per-cluster retry (disabled by default)
+  # retry:
+  #   enabled: true
+  #   maxRetries: 3
+  #   retryOnStatus: [429, 502, 503, 504]
+  #   initialInterval: 200ms
+  #   maxInterval: 5s
+
+  # Optional named Elasticsearch clusters (inherit default retry if omitted)
+  # clusters:
+  #   analytics:
+  #     urls:
+  #       - "http://localhost:9201"
+  #     collectionIndexMapping:
+  #       _default: analytics-index
+
+  # Optional rejection log settings (used with RejectionLogSinkResponseHandler)
+  # rejectionLog:
+  #   index: cbes-rejects
+  #   targetCluster: ""
+  #   includeSource: false
+
+  # Optional TLS (PEM bytes CaCert/Cert/Key are Go-struct-only, yaml:"-")
+  # tls:
+  #   skipVerify: false
 ```
 
-This `config.yml` tells the Connector:
+### Environment Variable Substitution
 
-*   Connect to Couchbase at `localhost:8091` using the username `user` and password `password` for the bucket `dcp-test`.
-*   Store progress (`checkpoints`) in the `checkpoint-bucket-name` bucket.
-*   Connect to Elasticsearch at `http://localhost:9200`.
-*   Send documents from the Couchbase `_default` collection to the Elasticsearch index named `indexname`.
-*   Use default values for batching and concurrency (unless uncommented and specified).
+When loading from a YAML file path (`string`), `newConnectorConfigFromPath` parses the YAML AST (`yaml.Node`) and
+replaces `${VAR_NAME}` placeholders in scalar nodes using `os.LookupEnv("VAR_NAME")` (comments are untouched; single-pass
+substitution prevents second-order expansion). Explicit YAML tags (e.g. `!!int ${ES_SIZE}`) are preserved; unquoted
+non-empty, non-merge (`"<<"`), non-null single-line scalars without `#` decode with typed YAML inference, while quoted
+values, empty strings, merge keys, null literals (`~`/`null`/`Null`/`NULL`), and multiline/`#` strings stay literal `!!str`.
 
-This simple configuration file covers the essential instructions for the Connector to start replicating data.
+> **Manual checkpointing:** `connector.go` validates `checkpoint.type` (`""`, `"manual"`, or `"auto"` — any other value
+> returns an error; `"auto"` logs a warning), clones `cfg.Dcp`, and always sets `Checkpoint.Type = "manual"` before
+> constructing the `go-dcp` client, ensuring checkpoints advance only after Elasticsearch writes complete.
 
-## How to Provide the Config to the Connector
+## Providing Config to `ConnectorBuilder`
 
-As shown in [Chapter 3: Connector](03_connector_.md), you provide the configuration when you build the Connector instance using the `NewConnectorBuilder`.
+`NewConnectorBuilder` accepts `any` of three types: a file path (`string`), a `config.Config` value, or a
+`*config.Config` pointer (any other type returns `"invalid config"` from `Build()`).
 
-You can give it the path to your YAML file:
+**From a YAML file path:**
 
 ```go
-// Simplified snippet from example/simple/main.go
+connector, err := dcpelasticsearch.NewConnectorBuilder("config.yml").Build()
+```
+
+**From a Go struct (`config.Config` or `*config.Config`):**
+
+```go
 import (
 	"github.com/Trendyol/go-dcp-elasticsearch"
+	"github.com/Trendyol/go-dcp-elasticsearch/config"
+	dcpConfig "github.com/Trendyol/go-dcp/config"
 )
 
 func main() {
-	// Create builder, giving it the path to the config file
-	connector, err := dcpelasticsearch.NewConnectorBuilder("config.yml").Build()
-	if err != nil {
-		panic(err) // Always handle errors!
-	}
-
-	// ... start and defer close ...
-}
-```
-
-Or, you can load the config yourself (e.g., from environment variables, a database, etc.) and provide the Go `Config` struct directly:
-
-```go
-// Example: Providing config struct directly
-import (
-	"github.com/Trendyol/go-dcp-elasticsearch"
-	"github.com/Trendyol/go-dcp-elasticsearch/config" // Import the config package
-)
-
-func main() {
-	// Create and populate the config struct manually
-	myConfig := &config.Config{
-		Dcp: config.Dcp{ /* ... couchbase settings ... */ },
+	cfg := config.Config{
+		Dcp: dcpConfig.Dcp{
+			Username:   "user",
+			Password:   "password",
+			BucketName: "dcp-test",
+			Hosts:      []string{"localhost:8091"},
+			Dcp: dcpConfig.ExternalDcp{
+				Group: dcpConfig.DCPGroup{Name: "groupName"},
+			},
+			Metadata: dcpConfig.Metadata{
+				Type: "couchbase",
+				Config: map[string]string{
+					"bucket":     "checkpoint-bucket-name",
+					"scope":      "_default",
+					"collection": "_default",
+				},
+			},
+		},
 		Elasticsearch: config.Elasticsearch{
 			Urls: []string{"http://localhost:9200"},
 			CollectionIndexMapping: map[string]string{
 				"_default": "my_target_index",
 			},
-			// ... other ES settings ...
+			// TLS PEM bytes (CaCert/Cert/Key) can only be set in Go:
+			// TLS: &config.TLS{CaCert: caPEM, Cert: certPEM, Key: keyPEM},
 		},
 	}
 
-	// Create builder, giving it the config struct
-	connector, err := dcpelasticsearch.NewConnectorBuilder("").SetConfig(myConfig).Build() // Use "" for path and SetConfig()
+	connector, err := dcpelasticsearch.NewConnectorBuilder(cfg).Build()
 	if err != nil {
 		panic(err)
 	}
-
-	// ... start and defer close ...
+	defer connector.Close()
+	connector.Start()
 }
 ```
-*(Note: When using `SetConfig`, you pass an empty string `""` to `NewConnectorBuilder` to indicate that you are providing the config via `SetConfig` rather than a file path.)*
 
-Most commonly, you'll use a YAML file as it's flexible and easy to manage outside of your Go code.
-
-## Inside the Config Structure (`config/config.go`)
-
-Let's peek at the Go code definition of the `Config` struct (`config/config.go`) to understand its structure.
+## Struct Definitions (`config/config.go`)
 
 ```go
-// Simplified snippet from config/config.go
-package config
-
-import (
-	"time"
-	"github.com/Trendyol/go-dcp/config" // Import go-dcp's config
-	"github.com/Trendyol/go-dcp/helpers"
-)
-
-// Config holds the overall configuration for the connector
 type Config struct {
-	// Elasticsearch section specific to go-dcp-elasticsearch
 	Elasticsearch Elasticsearch `yaml:"elasticsearch" mapstructure:"elasticsearch"`
-
-	// Dcp section is embedded from the underlying go-dcp library's config
-	Dcp config.Dcp `yaml:",inline" mapstructure:",squash"`
-
-	// Other go-dcp top-level fields are also embedded implicitly
-	// like hosts, username, password, bucketName, metadata, checkpoint, etc.
+	Dcp           config.Dcp    `yaml:",inline" mapstructure:",squash"`
 }
 
-// Elasticsearch holds settings specific to the Elasticsearch sink
 type Elasticsearch struct {
-	Urls                        []string          `yaml:"urls"`
-	Username                    string            `yaml:"username"`
-	Password                    string            `yaml:"password"`
-	CollectionIndexMapping      map[string]string `yaml:"collectionIndexMapping"`
-
-	// Performance related settings
-	BatchSizeLimit              int               `yaml:"batchSizeLimit"`
-	BatchTickerDuration         time.Duration     `yaml:"batchTickerDuration"`
-	BatchByteSizeLimit          any               `yaml:"batchByteSizeLimit"` // Can be int or string like "10mb"
-	ConcurrentRequest           int               `yaml:"concurrentRequest"`
-	CompressionEnabled          bool              `yaml:"compressionEnabled"`
-
-	// Elasticsearch client settings
-	MaxConnsPerHost             *int              `yaml:"maxConnsPerHost"`
-	MaxIdleConnDuration         *time.Duration    `yaml:"maxIdleConnDuration"`
-	DiscoverNodesInterval       *time.Duration    `yaml:"discoverNodesInterval"`
-	DisableDiscoverNodesOnStart bool              `yaml:"disableDiscoverNodesOnStart"`
-	TypeName                    string            `yaml:"typeName"` // Deprecated field in Elasticsearch
-
-	// Error logging settings
-	RejectionLog                RejectionLog      `yaml:"rejectionLog"`
+	BatchByteSizeLimit          any                      `yaml:"batchByteSizeLimit"`
+	BatchCommitTickerDuration   *time.Duration           `yaml:"batchCommitTickerDuration"`
+	CollectionIndexMapping      map[string]string        `yaml:"collectionIndexMapping"`
+	MaxConnsPerHost             *int                     `yaml:"maxConnsPerHost"`
+	MaxIdleConnDuration         *time.Duration           `yaml:"maxIdleConnDuration"`
+	ReadTimeout                 *time.Duration           `yaml:"readTimeout"`
+	WriteTimeout                *time.Duration           `yaml:"writeTimeout"`
+	DialTimeout                 *time.Duration           `yaml:"dialTimeout"`
+	MaxConnWaitTimeout          *time.Duration           `yaml:"maxConnWaitTimeout"`
+	MaxResponseBodySize         *int                     `yaml:"maxResponseBodySize"`
+	DiscoverNodesInterval       *time.Duration           `yaml:"discoverNodesInterval"`
+	Retry                       *Retry                   `yaml:"retry"`
+	TLS                         *TLS                     `yaml:"tls"`
+	Clusters                    map[string]Elasticsearch `yaml:"clusters"`
+	RejectionLog                RejectionLog             `yaml:"rejectionLog"`
+	Username                    string                   `yaml:"username"`
+	Password                    string                   `yaml:"password"`
+	TypeName                    string                   `yaml:"typeName"`
+	Urls                        []string                 `yaml:"urls"`
+	BatchSizeLimit              int                      `yaml:"batchSizeLimit"`
+	BatchTickerDuration         time.Duration            `yaml:"batchTickerDuration"`
+	ConcurrentRequest           int                      `yaml:"concurrentRequest"`
+	MaxRetries                  int                      `yaml:"maxRetries"`
+	MaxIdemponentCallAttempts   int                      `yaml:"maxIdemponentCallAttempts"`
+	CompressionEnabled          bool                     `yaml:"compressionEnabled"`
+	DisableDiscoverNodesOnStart bool                     `yaml:"disableDiscoverNodesOnStart"`
 }
 
-// RejectionLog specifies where to log documents rejected by Elasticsearch
+type Retry struct {
+	RetryOnStatus   []int         `yaml:"retryOnStatus"`
+	MaxRetries      int           `yaml:"maxRetries"`
+	InitialInterval time.Duration `yaml:"initialInterval"`
+	MaxInterval     time.Duration `yaml:"maxInterval"`
+	Enabled         bool          `yaml:"enabled"`
+}
+
 type RejectionLog struct {
-	Index         string `yaml:"index"`         // The ES index for rejection logs
-	IncludeSource bool   `yaml:"includeSource"` // Whether to include the rejected document source
+	Index         string `yaml:"index"`
+	TargetCluster string `yaml:"targetCluster"`
+	IncludeSource bool   `yaml:"includeSource"`
 }
 
-// ApplyDefaults sets default values for fields if they are not provided
-func (c *Config) ApplyDefaults() {
-	// ... (Checks and sets defaults for Elasticsearch fields) ...
-	if c.Elasticsearch.BatchTickerDuration == 0 {
-		c.Elasticsearch.BatchTickerDuration = 10 * time.Second
-	}
-	// ... etc. ...
+type TLS struct {
+	CaCert     []byte `yaml:"-" json:"-"`
+	Cert       []byte `yaml:"-" json:"-"`
+	Key        []byte `yaml:"-" json:"-"`
+	SkipVerify bool   `yaml:"skipVerify" json:"skipVerify"`
 }
 ```
 
-As you can see:
+> Note on `TLS`: `CaCert`, `Cert`, and `Key` are tagged `yaml:"-"` and are ignored by YAML unmarshaling; supply them in
+> Go via `config.Config` / `*config.Config`. Only `tls.skipVerify` is loaded from YAML.
 
-*   The main `Config` struct includes an `Elasticsearch` field (which holds all the settings specific to Elasticsearch) and also embeds `config.Dcp` and other fields from the underlying `go-dcp` library's configuration structure. This means you specify Couchbase settings (like `hosts`, `bucketName`) directly at the top level of your `config.yml`.
-*   The `Elasticsearch` struct defines all the parameters needed for the Elasticsearch connection and behavior.
-*   The `CollectionIndexMapping` is a `map[string]string`, where the key is the Couchbase Collection name and the value is the target Elasticsearch Index name. This is a critical part of the configuration for directing data.
-*   There's a separate `RejectionLog` struct for configuring where failed Elasticsearch requests should be logged within Elasticsearch itself.
-*   The `ApplyDefaults()` method is automatically called when the config is loaded. It ensures that if you don't specify optional fields like `BatchSizeLimit` or `BatchTickerDuration`, sensible default values are used. This makes it easier to get started with a minimal config file.
+## Defaults, Normalization & Validation
 
-When the Connector is built, it loads the Config (from file or struct), applies defaults, and then uses the values within the `Config` object to initialize the [Elasticsearch Client](07_elasticsearch_client_.md), configure the [Bulk Processor](06_bulk_processor_.md), and set up the underlying `go-dcp` library for connecting to Couchbase.
+During `Build()`, the connector verifies a mapper is configured and then runs:
+
+1. **`cfg.NormalizeElasticsearchClusterKeys()`** — trims whitespace via `NormalizeClusterKey`, rejects empty names,
+   non-UTF-8 names, the reserved name `"default"` (case-insensitive) inside `elasticsearch.clusters`, and duplicate keys
+   after normalization.
+2. **`cfg.ApplyDefaults()`** — calls `ApplyElasticsearchDefaults` on `cfg.Elasticsearch`:
+   * `BatchTickerDuration`: `1s`
+   * `BatchSizeLimit`: `1000` (per bulk request, matching CBES `actions`)
+   * `BatchByteSizeLimit`: `10mb` (resolved to integer bytes via `go-dcp/helpers`)
+   * `BatchCommitTickerDuration`: `5s` (set `0s` explicitly for synchronous per-batch commits)
+   * `ConcurrentRequest`: `4` (max concurrent pipelined in-flight bulk requests)
+   * `DiscoverNodesInterval`: `5m` (`0s` disables periodic polling)
+   * `MaxRetries`: `math.MaxInt`
+   * When `Retry != nil && Retry.Enabled`, `ApplyRetryDefaults` sets:
+     * `MaxRetries`: `3`
+     * `RetryOnStatus`: `[429, 502, 503, 504]`
+     * `InitialInterval`: `200ms`
+     * `MaxInterval`: `5s`
+   * For each entry in `cfg.Elasticsearch.Clusters`: if `block.Retry == nil` and the default cluster has `Retry != nil`,
+     the named cluster inherits a **deep copy** of the default cluster's resolved `Retry` struct before
+     `ApplyElasticsearchDefaults` runs on it. (Batching limits and `typeName` are read only from the root
+     `elasticsearch` block.)
+   * Transport defaults applied in `elasticsearch/client/client.go`:
+     * `MaxConnsPerHost`: `fasthttp.DefaultMaxConnsPerHost` (`512`)
+     * `MaxIdleConnDuration`: `fasthttp.DefaultMaxIdleConnDuration` (`10s`)
+     * `ReadTimeout`: `30s`
+     * `WriteTimeout`: `30s`
+     * `DialTimeout`: `5s`
+     * `MaxConnWaitTimeout`: `5s`
+     * `MaxResponseBodySize`: `64 MiB`
+     * `MaxIdemponentCallAttempts`: `1` (when zero)
+3. **`cfg.Validate()`** — checks bounds and consistency across the default and named cluster blocks: `batchSizeLimit`
+   `0..1_000_000`, `batchByteSizeLimit` positive whole-byte count `<= 1 GiB`, `concurrentRequest` `0..1024`,
+   non-negative ticker/`maxRetries`/`discoverNodesInterval` (`< math.MaxInt64`), positive transport timeouts and
+   `maxResponseBodySize` (`< math.MaxInt`), `retryOnStatus` in `400..599` with `initialInterval <= maxInterval < math.MaxInt64`,
+   paired mTLS `Cert`/`Key`, no nested `clusters`, valid non-empty UTF-8 `collectionIndexMapping` entries, valid
+   `rejectionLog.index`, and valid seed URLs (no control characters, valid port `1..65535`, no `@` in path, no query
+   strings or fragments, `https://` required when TLS is configured, and no mixed `http://` + `https://` pools).
+
+For the full field-by-field table, see [README.md](../README.md#elasticsearch-specific-configuration).
+
+## Credential Redaction
+
+`Config`, `Elasticsearch`, and `TLS` implement `String()`, `slog.LogValuer` (`LogValue()`), and custom `MarshalJSON()`
+so serializing or logging config automatically redacts:
+
+* Non-empty `Password` fields (and `Dcp.Password`, `Dcp.API.AuthToken`, sensitive metadata/membership map keys) to `"*****"`.
+* Credentials embedded in `Urls` / `Dcp.Hosts` via `dcpConfig.SanitizeURLCredentials`.
+* Raw `TLS.{CaCert,Cert,Key}` bytes (`json:"-"`).
 
 ## Summary
 
-In this chapter, we focused on the **Config**, the essential instruction manual for the `go-dcp-elasticsearch` Connector. We learned that it's typically a YAML file that tells the Connector where to connect (Couchbase and Elasticsearch addresses/credentials), how to map data from Couchbase Collections to Elasticsearch Indexes (`collectionIndexMapping`), and various performance and error handling settings.
-
-We saw how to provide the Config to the ConnectorBuilder and looked at the structure of the `Config` and `Elasticsearch` Go structs to understand the available settings.
-
-Understanding the Config is crucial because it dictates the fundamental behavior of the connector – where data comes from, where it goes, and how efficiently it gets there.
-
-Now that the Connector knows *where* the data comes from and *where* it should generally go, the next question is *how* the content of the Couchbase document should be transformed or prepared before being sent to Elasticsearch. This is the job of the **Mapper**.
+`Config` combines inline `go-dcp` settings with `elasticsearch` sink settings (including multi-cluster definitions,
+per-cluster retry inheritance, TLS, and rejection logging), accepts YAML file paths (with `${ENV_VAR}` expansion) or Go
+structs directly in `NewConnectorBuilder`, and applies defaults and cluster-key normalization automatically.
 
 [Next Chapter: Mapper](05_mapper_.md)

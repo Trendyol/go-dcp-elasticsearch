@@ -1,5 +1,5 @@
-github.com/Trendyol/go-dcp v1.4.1 h1:ioXHzWZyXV4ZrS5ATg62rB4iwv5GiJe2j4lvZHLHLUQ=
-github.com/Trendyol/go-dcp v1.4.1/go.mod h1:wNBjqLqDgLq/JnPHhVBchkUTcMFGWwd8x/OgH8lsLqg=
+github.com/Trendyol/go-dcp v1.4.2 h1:9da7gLQRRaAJ02sBfcdvMsLdwuH0hGXsQuz/rvkAo/A=
+github.com/Trendyol/go-dcp v1.4.2/go.mod h1:gr/ItL8sIGhRvkuOcwFkn+MWLcqeZQR9YGwnUobPq3g=
 github.com/ansrivas/fiberprometheus/v2 v2.18.0 h1:cxjAl2urLYbUu0/2KusrA8Vxkk/8v2WRzmlrhvsR3GE=
 github.com/ansrivas/fiberprometheus/v2 v2.18.0/go.mod h1:3YCvolUcblrr6IPZqPmHvWw5NJHHNrKS58XIrYXMinY=
 github.com/asaskevich/EventBus v0.0.0-20200907212545-49d423059eef h1:2JGTg6JapxP9/R33ZaagQtAM4EkkSYnIAlOG5EI8gkM=
@@ -18,16 +18,14 @@ github.com/clipperhouse/uax29/v2 v2.2.0 h1:ChwIKnQN3kcZteTXMgb1wztSgaU+ZemkgWdoh
 github.com/clipperhouse/uax29/v2 v2.2.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/cloudwego/base64x v0.1.7 h1:NppS+Fgzg5ovhn4NkUXaDT3x9jldgH5ToMCqzBSi2zI=
 github.com/cloudwego/base64x v0.1.7/go.mod h1:Cu1PV9zfrSf7ET2tIbWbbEy7jO7HHJ13q4X2SQ8aWYg=
-github.com/couchbase/gocbcore/v10 v10.10.0 h1:rNMNki4NCXg233cvmbM0uDYn3+W2JjOh+oZK89IjgOc=
-github.com/couchbase/gocbcore/v10 v10.10.0/go.mod h1:scMkWvKdSzElNe+2nE/B/vMw6nOii6VelHBsbkTQdp8=
+github.com/couchbase/gocbcore/v10 v10.10.1 h1:oQGWpOmmdd7IVj6F8Kai5v0XhThC3kFId/J4HTnUmLU=
+github.com/couchbase/gocbcore/v10 v10.10.1/go.mod h1:scMkWvKdSzElNe+2nE/B/vMw6nOii6VelHBsbkTQdp8=
 github.com/couchbaselabs/gocaves/client v0.0.0-20250107114554-f96479220ae8 h1:MQfvw4BiLTuyR69FuA5Kex+tXUeLkH+/ucJfVL1/hkM=
 github.com/couchbaselabs/gocaves/client v0.0.0-20250107114554-f96479220ae8/go.mod h1:AVekAZwIY2stsJOMWLAS/0uA/+qdp7pjO8EHnl61QkY=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/elastic/go-elasticsearch/v7 v7.17.10 h1:TCQ8i4PmIJuBunvBS6bwT2ybzVFxxUhhltAs3Gyu1yo=
-github.com/elastic/go-elasticsearch/v7 v7.17.10/go.mod h1:OJ4wdbtDNk5g503kvlHLyErCgQwwzmDtaFC4XyOxXA4=
 github.com/emicklei/go-restful/v3 v3.14.0 h1:6V6Ba8/5W1Z7amPinklZeCMlHBMwj53thpfxazCLMX4=
 github.com/emicklei/go-restful/v3 v3.14.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=

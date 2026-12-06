@@ -10,7 +10,7 @@ import (
 
 func mapper(event couchbase.Event) []document.ESActionDocument {
 	if event.IsMutated {
-		e := document.NewDocUpdateAction(event.Key, event.Value, nil, "mfk")
+		e := document.NewDocUpdateAction(event.Key, event.Value, nil, "details")
 		return []document.ESActionDocument{e}
 	}
 	e := document.NewDeleteAction(event.Key, nil)

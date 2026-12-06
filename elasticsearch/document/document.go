@@ -1,8 +1,11 @@
 package document
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json"
 	"time"
+
+	"github.com/Trendyol/go-dcp-elasticsearch/helper"
 )
 
 type EsAction string
@@ -22,6 +25,28 @@ type ESActionDocument struct {
 	IndexName  string
 	Source     []byte
 	ID         []byte
+}
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+func encodeDocUpdateSource(partialIndexObjectName string, source []byte) []byte {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(source, utf8BOM))
+	if len(trimmed) == 0 {
+		trimmed = []byte("null")
+	} else if !json.Valid(trimmed) {
+		// Prevent invalid raw JSON bytes from injecting sibling fields or closing the
+		// outer {"doc":...} wrapper to inject top-level _update directives; emit a
+		// guaranteed-invalid JSON object so bulk's partitionValidUpdateActions (or
+		// Elasticsearch for direct callers) rejects this item without mutating siblings.
+		trimmed = nil
+	}
+	out := make([]byte, 0, len(partialIndexObjectName)+len(trimmed)+6)
+	out = append(out, '{', '"')
+	out = helper.AppendEscapedJSONString(out, helper.Byte(partialIndexObjectName))
+	out = append(out, '"', ':')
+	out = append(out, trimmed...)
+	out = append(out, '}')
+	return out
 }
 
 func NewDeleteAction(key []byte, routing *string) ESActionDocument {
@@ -64,7 +89,7 @@ func NewDocUpdateAction(key []byte, source []byte, routing *string, partialIndex
 	return ESActionDocument{
 		ID:      key,
 		Routing: routing,
-		Source:  []byte(fmt.Sprintf(`{"%s":%s}`, partialIndexObjectName, source)),
+		Source:  encodeDocUpdateSource(partialIndexObjectName, source),
 		Type:    DocUpdate,
 	}
 }
@@ -79,7 +104,7 @@ func NewDocUpdateActionWithIndexName(
 	return ESActionDocument{
 		ID:        key,
 		Routing:   routing,
-		Source:    []byte(fmt.Sprintf(`{"%s":%s}`, partialIndexObjectName, source)),
+		Source:    encodeDocUpdateSource(partialIndexObjectName, source),
 		Type:      DocUpdate,
 		IndexName: indexName,
 	}

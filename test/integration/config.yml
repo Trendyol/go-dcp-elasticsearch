@@ -1,30 +1,41 @@
 hosts:
-  - localhost:8091
-username: user
-password: 123456
+  - "${CB_HOST}"
+username: "${CB_USERNAME}"
+password: "${CB_PASSWORD}"
 bucketName: dcp-test
 rollbackMitigation:
-  disabled: true
+  disabled: false
+  interval: 1s
 checkpoint:
   type: manual
+  autoReset: earliest
 dcp:
   group:
-    name: groupName
+    name: integration-travel-sample
+    membership:
+      type: static
+      memberNumber: 1
+      totalMembers: 1
 metadata:
   type: couchbase
-  readOnly: true
   config:
-    bucket: dcp-test
+    bucket: checkpoint
     scope: _default
     collection: _default
+api:
+  disabled: false
+  port: 18080
 elasticsearch:
   batchSizeLimit: 1000
-  batchTickerDuration: 5s
-  batchCommitTickerDuration: 120s
-  batchByteSizeLimit: 90614720
-  concurrentRequest: 12
+  batchTickerDuration: 500ms
+  batchCommitTickerDuration: 2s
+  batchByteSizeLimit: 10mb
+  concurrentRequest: 4
+  compressionEnabled: true
+  username: "${ES_USERNAME}"
+  password: "${ES_PASSWORD}"
   collectionIndexMapping:
-    _default: test
+    _default: test-travel-sample
   urls:
-    - "http://localhost:9200"
+    - "${ES_URL}"
   maxIdemponentCallAttempts: 1

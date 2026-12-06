@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+
 	"github.com/Trendyol/go-dcp-elasticsearch"
 	"github.com/Trendyol/go-dcp-elasticsearch/couchbase"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch"
@@ -30,11 +31,10 @@ func main() {
 	connector.Start()
 }
 
-type SinkResponseHandler struct {
-}
+type SinkResponseHandler struct{}
 
 func (crh *SinkResponseHandler) OnInit(_ *elasticsearch.SinkResponseHandlerInitContext) {
-	fmt.Printf("OnInit")
+	fmt.Println("OnInit")
 }
 
 func (crh *SinkResponseHandler) OnSuccess(ctx *elasticsearch.SinkResponseHandlerContext) {

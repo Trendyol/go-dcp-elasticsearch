@@ -26,6 +26,10 @@ const (
 		`"lang":"painless","params":{"item":{"id":1,"name":"test"}}}`
 )
 
+func getEsActionJSON(docID []byte, action document.EsAction, indexName string, routing *string, source []byte, typeName []byte) []byte {
+	return appendEsActionJSON(nil, docID, action, indexName, routing, source, typeName)
+}
+
 func Test_getEsActionJSON(t *testing.T) {
 	t.Run("basic_index_actions", testBasicIndexActions)
 	t.Run("routing_index_actions", testRoutingIndexActions)
@@ -128,7 +132,7 @@ func testBasicScriptUpdate(t *testing.T) {
 	actionJSON := getEsActionJSON(docID, action, testIndexName, routing, script, typeName)
 
 	expectedAction := fmt.Sprintf(`{"update":{"_index":"%s","_id":"%s"}}`, testIndexName, testDocID) + "\n" +
-		fmt.Sprintf(`{"script":%s,"scripted_upsert":true}`, scriptTemplate) + "\n"
+		fmt.Sprintf(`{"script":%s,"scripted_upsert":true,"upsert":{}}`, scriptTemplate) + "\n"
 
 	assertJSONEqual(t, expectedAction, string(actionJSON))
 }
@@ -160,8 +164,8 @@ func TestBulk_executeSinkResponseHandler(t *testing.T) {
 			{IndexName: "someIndex", ID: []byte("2"), Type: document.Index},
 		}
 
-		errorData := map[string]string{
-			"2:someIndex": "a error occurred",
+		errorData := map[int]string{
+			1: "a error occurred",
 		}
 
 		// When
@@ -193,8 +197,14 @@ func Test_getActionKey_clusterKey(t *testing.T) {
 		Type:       document.Index,
 		ClusterKey: "eu",
 	}
-	if got := getActionKey(a); got != "eu::1:idx" {
-		t.Fatalf("getActionKey = %q, want eu::1:idx", got)
+	def := document.ESActionDocument{
+		ID:         []byte("eu::1"),
+		IndexName:  "idx",
+		Type:       document.Index,
+		ClusterKey: "",
+	}
+	if getActionKey(a) == getActionKey(def) {
+		t.Fatal("default cluster key with '::' in ID must not collide with named cluster key")
 	}
 
 	r := "r"
@@ -205,8 +215,24 @@ func Test_getActionKey_clusterKey(t *testing.T) {
 		ClusterKey: "eu",
 		Routing:    &r,
 	}
-	if got := getActionKey(ar); got != "eu::1:idx:r" {
-		t.Fatalf("getActionKey with routing = %q, want eu::1:idx:r", got)
+	if getActionKey(a) == getActionKey(ar) {
+		t.Fatal("routed and unrouted action keys must differ")
+	}
+
+	colonID := document.ESActionDocument{
+		ID:        []byte("a:idx"),
+		IndexName: "r1",
+		Type:      document.Index,
+	}
+	r1 := "r1"
+	colonRouting := document.ESActionDocument{
+		ID:        []byte("a"),
+		IndexName: "idx",
+		Type:      document.Index,
+		Routing:   &r1,
+	}
+	if getActionKey(colonID) == getActionKey(colonRouting) {
+		t.Fatal("colon in ID without routing must not collide with routing key")
 	}
 }
 
@@ -221,11 +247,11 @@ func Test_fillErrorDataWithBulkRequestError(t *testing.T) {
 	result := fillErrorDataWithBulkRequestError(batchActions, errors.New("bulk request error, 400"))
 
 	// Then
-	if result["1:someIndex"] != "bulk request error, 400" {
-		t.Fatalf("result' key `1:someIndex` must equal to `bulk request error, 400` but has %s", result["1:someIndex"])
+	if result[0] != "bulk request error, 400" {
+		t.Fatalf("result[0] must equal `bulk request error, 400` but has %s", result[0])
 	}
-	if result["2:someIndex"] != "bulk request error, 400" {
-		t.Fatalf("result' key `2:someIndex` must equal to `bulk request error, 400` but has %s", result["2:someIndex"])
+	if result[1] != "bulk request error, 400" {
+		t.Fatalf("result[1] must equal `bulk request error, 400` but has %s", result[1])
 	}
 }
 
@@ -327,7 +353,7 @@ func assertJSONEqual(t *testing.T, expected, actual string) {
 		t.Fatalf("Number of lines differ. Expected %d lines, got %d lines", len(expectedParts), len(actualParts))
 	}
 
-	for i := 0; i < len(expectedParts); i++ {
+	for i := range expectedParts {
 		expectedLine := strings.TrimSpace(expectedParts[i])
 		actualLine := strings.TrimSpace(actualParts[i])
 

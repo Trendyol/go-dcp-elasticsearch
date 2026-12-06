@@ -1,6 +1,14 @@
-# Historical test-only fixture certs from removed inline elastic/go-elasticsearch fork.
-# gitleaks v8.28.0 emits invalid SARIF (endColumn: 0) for these deleted test keys, breaking upload-sarif.
+# Historical test-only fixture certs/keys from removed inline elastic/go-elasticsearch fork.
+# gitleaks v8.28.0 emits invalid SARIF (endColumn: 0) or duplicate warnings for these deleted test keys.
 89e5ce63070a9dc5175d7821b5200999c0e219e4:es/.ci/certs/testnode.key:private-key:1
 6a43dc1c8774b0398e89726706b4d81a8222e781:es/.ci/certs/testnode.key:private-key:1
 c37937a2ff83fd70bc68c2e94835d82a37ee6816:es/.ci/certs/testnode.key:private-key:1
 3c89cdb68f9106e375ca02c5b29a6242b043519e:es/.ci/certs/testnode.key:private-key:1
+89e5ce63070a9dc5175d7821b5200999c0e219e4:es/elasticsearch_internal_test.go:private-key:805
+6a43dc1c8774b0398e89726706b4d81a8222e781:es/elasticsearch_internal_test.go:private-key:805
+c37937a2ff83fd70bc68c2e94835d82a37ee6816:es/elasticsearch_internal_test.go:private-key:805
+3c89cdb68f9106e375ca02c5b29a6242b043519e:es/elasticsearch_internal_test.go:private-key:805
+89e5ce63070a9dc5175d7821b5200999c0e219e4:es/estransport/testdata/key.pem:private-key:1
+6a43dc1c8774b0398e89726706b4d81a8222e781:es/estransport/testdata/key.pem:private-key:1
+c37937a2ff83fd70bc68c2e94835d82a37ee6816:es/estransport/testdata/key.pem:private-key:1
+3c89cdb68f9106e375ca02c5b29a6242b043519e:es/estransport/testdata/key.pem:private-key:1

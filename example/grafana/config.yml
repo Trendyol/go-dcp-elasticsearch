@@ -3,18 +3,40 @@ hosts:
 username: user
 password: password
 bucketName: dcp-test
+
 dcp:
   group:
     name: groupName
+    membership:
+      type: couchbase
+
 metadata:
   type: couchbase
   config:
-    bucket: dcp-test
+    bucket: checkpoint
     scope: _default
     collection: _default
+
+api:
+  port: 8080
+
+metric:
+  path: /metrics
+
 elasticsearch:
-  collectionIndexMapping:
-    _default: index-test
   urls:
     - "http://elasticsearch:9200"
+  collectionIndexMapping:
+    _default: index-test
+  batchSizeLimit: 1000
+  batchByteSizeLimit: 10mb
+  batchTickerDuration: 1s
+  batchCommitTickerDuration: 5s
+  concurrentRequest: 4
   maxIdemponentCallAttempts: 1
+  retry:
+    enabled: true
+    maxRetries: 3
+    retryOnStatus: [429, 502, 503, 504]
+    initialInterval: 200ms
+    maxInterval: 5s

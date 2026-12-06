@@ -1,13 +1,11 @@
+version: 2
+
 project_name: go-dcp-elasticsearch
 
 release:
   github:
     name: go-dcp-elasticsearch
     owner: Trendyol
-
-before:
-  hooks:
-    - go mod tidy
 
 builds:
   - skip: true
