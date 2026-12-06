@@ -3,10 +3,52 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "daily"
-    open-pull-requests-limit: 10
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
-      prefix: "chore: bump"
-    allow:
-      - dependency-name: github.com/Trendyol/go-dcp
-      - dependency-name: github.com/elastic/go-elasticsearch/v7
+      prefix: "chore"
+
+  - package-ecosystem: "gomod"
+    directories:
+      - "/"
+      - "/test/integration"
+      - "/example/default-mapper"
+      - "/example/doc-update"
+      - "/example/grafana"
+      - "/example/multi-cluster"
+      - "/example/script-update"
+      - "/example/simple"
+      - "/example/simple-logger"
+      - "/example/simple-rejection-log-sink-response-handler"
+      - "/example/simple-sink-response-handler"
+      - "/example/struct-config"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/test/couchbase"
+      - "/example/default-mapper"
+      - "/example/doc-update"
+      - "/example/grafana"
+      - "/example/grafana/couchbase"
+      - "/example/multi-cluster"
+      - "/example/script-update"
+      - "/example/simple"
+      - "/example/simple-logger"
+      - "/example/simple-rejection-log-sink-response-handler"
+      - "/example/simple-sink-response-handler"
+      - "/example/struct-config"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"

@@ -3,33 +3,107 @@ name: Integration
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
   pull_request:
     branches: [master]
     types: [opened, reopened, synchronize]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      elasticsearch_version:
+        description: 'Elasticsearch version to test'
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - '7.17.28'
+          - '8.18.1'
+          - '9.2.1'
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  integration:
+  plan:
+    name: Resolve ES Matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Select Elasticsearch versions
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.elasticsearch_version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "all" ]; then
+            major="${INPUT_VERSION%%.*}"
+            versions=$(jq -nc --arg v "$INPUT_VERSION" --arg m "$major" '[{"es_version":$v,"es_major":$m}]')
+          else
+            versions='[{"es_version":"7.17.28","es_major":"7"},{"es_version":"8.18.1","es_major":"8"},{"es_version":"9.2.1","es_major":"9"}]'
+          fi
+          echo "versions=${versions}" >> "$GITHUB_OUTPUT"
+          echo "Selected Elasticsearch matrix: ${versions}"
+
+  integration:
+    name: Integration (ES ${{ matrix.es_version }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.versions) }}
+    env:
+      ES_VERSION: ${{ matrix.es_version }}
+      EXPECTED_ES_MAJOR: ${{ matrix.es_major }}
+      ES_URL: http://localhost:9200
+      ES_USERNAME: elastic
+      ES_PASSWORD: elasticpass
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
 
-      - name: Start containers
+      - name: Start Couchbase and Elasticsearch ${{ matrix.es_version }}
         run: make compose
 
-      - name: Integration Test
-        run: go test -v test/integration/integration_test.go
-        env:
-          INPUT_PUBLISH: false
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run integration tests
+        run: |
+          go mod verify
+          (cd test/integration && go mod verify && go test -v -race -count=1 -timeout=10m .)
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Stop containers
+        if: always()
+        run: docker compose down -v --remove-orphans
