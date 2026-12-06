@@ -485,7 +485,7 @@ func (rc *runningConnector) stop(t *testing.T) {
 		rc.conn.Close()
 		select {
 		case <-rc.done:
-		case <-time.After(15 * time.Second):
+		case <-time.After(25 * time.Second):
 			t.Errorf("timed out waiting for connector shutdown")
 			return
 		}

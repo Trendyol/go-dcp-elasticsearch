@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -19,11 +20,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -810,9 +813,16 @@ func TestElasticsearch_E2E_CrashRecoveryNamedRejectionLogAndIdempotentDelete(t *
 		if err != nil {
 			t.Fatalf("build connector: %v", err)
 		}
+		t.Cleanup(conn.Close)
 		done := make(chan struct{})
+		panicCh := make(chan any, 1)
 		go func() {
 			defer close(done)
+			defer func() {
+				if r := recover(); r != nil {
+					panicCh <- r
+				}
+			}()
 			conn.Start()
 		}()
 
@@ -836,6 +846,11 @@ func TestElasticsearch_E2E_CrashRecoveryNamedRejectionLogAndIdempotentDelete(t *
 		case <-done:
 		case <-time.After(10 * time.Second):
 			t.Fatal("connector.Start() did not return after Close()")
+		}
+		select {
+		case p := <-panicCh:
+			t.Fatalf("connector.Start() panicked during bounded shutdown: %v", p)
+		default:
 		}
 	})
 }
@@ -1077,7 +1092,7 @@ elasticsearch:
 		if _, err := strconv.ParseFloat(fields[len(fields)-1], 64); err != nil {
 			t.Fatalf("invalid Prometheus float in line %q: %v", line, err)
 		}
-		seriesKey := fields[0]
+		seriesKey := extractPrometheusSeriesKey(line)
 		if _, dup := seenSeries[seriesKey]; dup {
 			t.Fatalf("duplicate Prometheus series emitted: %s", seriesKey)
 		}
@@ -1088,4 +1103,458 @@ elasticsearch:
 			t.Fatalf("metric %s TYPE = %q, want %q", name, got, wantType)
 		}
 	}
+}
+
+func extractPrometheusSeriesKey(line string) string {
+	inQuotes := false
+	escaped := false
+	inBraces := false
+	for i := range len(line) {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuotes = true
+		case '{':
+			inBraces = true
+		case '}':
+			if inBraces {
+				return line[:i+1]
+			}
+		case ' ', '\t':
+			if !inBraces {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+type errorRecordingHandler struct {
+	mu      sync.Mutex
+	errors  []error
+	success int
+}
+
+func (h *errorRecordingHandler) OnInit(_ *dcpElasticsearch.SinkResponseHandlerInitContext)       {}
+func (h *errorRecordingHandler) OnBeforeBulk(_ *dcpElasticsearch.SinkResponseHandlerBulkContext) {}
+func (h *errorRecordingHandler) OnAfterBulk(_ *dcpElasticsearch.SinkResponseHandlerBulkContext)  {}
+func (h *errorRecordingHandler) OnSuccess(_ *dcpElasticsearch.SinkResponseHandlerContext) {
+	h.mu.Lock()
+	h.success++
+	h.mu.Unlock()
+}
+
+func (h *errorRecordingHandler) OnError(ctx *dcpElasticsearch.SinkResponseHandlerContext) {
+	h.mu.Lock()
+	if ctx != nil {
+		h.errors = append(h.errors, ctx.Err)
+	}
+	h.mu.Unlock()
+}
+
+func (h *errorRecordingHandler) errorCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.errors)
+}
+
+func TestElasticsearch_E2E_ShutdownAndRejectionSafety(t *testing.T) {
+	env := loadTestEnv(t)
+	es := newAdminESClient(t, env)
+
+	t.Run("doc_update_injection_rejected_without_overwriting_siblings", func(t *testing.T) {
+		const (
+			idx    = "test-e2e-docupdate-inj"
+			rejIdx = "test-e2e-docupdate-rej"
+			docID  = "user-inj-1"
+			bomID  = "user-bom-1"
+		)
+		esCreateIndex(t, es, idx, `{}`)
+		esDeleteIndex(t, es, rejIdx)
+		t.Cleanup(func() {
+			esDeleteIndex(t, es, idx)
+			esDeleteIndex(t, es, rejIdx)
+		})
+
+		// Pre-seed document in ES with role="user" and object details field matching bomID.
+		status, body := esDo(t, es, http.MethodPut, "/"+idx+"/_doc/"+docID, "refresh=true", `{"role":"user","details":{"ok":false}}`)
+		if status != http.StatusCreated && status != http.StatusOK {
+			t.Fatalf("seed doc failed %d: %s", status, body)
+		}
+
+		cfg := baseLiveConfig(env, "grp-e2e-docupdate-inj", 0, config.Elasticsearch{
+			Username:               env.esUser,
+			Password:               env.esPass,
+			BatchSizeLimit:         10,
+			BatchTickerDuration:    150 * time.Millisecond,
+			ConcurrentRequest:      2,
+			CollectionIndexMapping: map[string]string{"_default": idx},
+			RejectionLog: config.RejectionLog{
+				Index:         rejIdx,
+				IncludeSource: false,
+			},
+		})
+		builder := dcpelasticsearch.NewConnectorBuilder(cfg).
+			SetMapper(func(ev couchbase.Event) []document.ESActionDocument {
+				if !ev.IsMutated {
+					return nil
+				}
+				key := string(ev.Key)
+				if key != docID && key != bomID {
+					return nil
+				}
+				return []document.ESActionDocument{
+					document.NewDocUpdateActionWithIndexName(ev.Key, ev.Value, nil, idx, "details"),
+				}
+			}).
+			SetSinkResponseHandler(dcpElasticsearch.NewRejectionLogSinkResponseHandler())
+
+		rc := startConnector(t, builder)
+		cb := newCBAgent(t, env, "live-test")
+		// Malicious non-JSON bytes attempting sibling-field overwrite of "role".
+		cb.upsert(t, "_default", "_default", docID, []byte(`1,"role":"admin","verified":true`), 0)
+		// Valid JSON prefixed with UTF-8 BOM must succeed.
+		cb.upsert(t, "_default", "_default", bomID, append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"ok":true}`)...), 0)
+
+		waitFor(t, 30*time.Second, "injection rejected to rejection log", func() bool {
+			requireNotPanicked(t, rc)
+			esRefresh(t, es, rejIdx)
+			return esCount(t, es, rejIdx) >= 1
+		})
+		waitFor(t, 30*time.Second, "BOM doc update indexed", func() bool {
+			requireNotPanicked(t, rc)
+			esRefresh(t, es, idx)
+			st, _ := esGetDoc(t, es, idx, bomID, "")
+			return st == http.StatusOK
+		})
+		rc.stop(t)
+
+		esRefresh(t, es, idx)
+		st, doc := esGetDoc(t, es, idx, docID, "")
+		if st != http.StatusOK {
+			t.Fatalf("expected seeded doc %s to remain (200), got %d", docID, st)
+		}
+		src, _ := doc["_source"].(map[string]any)
+		if src["role"] != "user" {
+			t.Fatalf("DocUpdate injection overwrote sibling field role=%v (full=%v)", src["role"], src)
+		}
+	})
+
+	t.Run("rejection_log_preserves_at_timestamp_with_bulk_retry_enabled", func(t *testing.T) {
+		const (
+			idx    = "test-e2e-rej-prose"
+			rejIdx = "test-e2e-rej-prose-log"
+			docID  = "bad-ts-1"
+		)
+		esCreateIndex(t, es, idx, `{"mappings":{"properties":{"@timestamp":{"type":"date"}}}}`)
+		esDeleteIndex(t, es, rejIdx)
+		t.Cleanup(func() {
+			esDeleteIndex(t, es, idx)
+			esDeleteIndex(t, es, rejIdx)
+		})
+
+		cfg := baseLiveConfig(env, "grp-e2e-rej-prose", 0, config.Elasticsearch{
+			Username:               env.esUser,
+			Password:               env.esPass,
+			BatchSizeLimit:         10,
+			BatchTickerDuration:    150 * time.Millisecond,
+			ConcurrentRequest:      2,
+			CollectionIndexMapping: map[string]string{"_default": idx},
+			Retry: &config.Retry{
+				Enabled:         true,
+				MaxRetries:      2,
+				RetryOnStatus:   []int{429, 502, 503, 504},
+				InitialInterval: 50 * time.Millisecond,
+				MaxInterval:     100 * time.Millisecond,
+			},
+			RejectionLog: config.RejectionLog{Index: rejIdx},
+		})
+		builder := dcpelasticsearch.NewConnectorBuilder(cfg).
+			SetMapper(func(ev couchbase.Event) []document.ESActionDocument {
+				if !ev.IsMutated || string(ev.Key) != docID {
+					return nil
+				}
+				return []document.ESActionDocument{document.NewIndexActionWithIndexName(idx, ev.Key, ev.Value, nil)}
+			}).
+			SetSinkResponseHandler(dcpElasticsearch.NewRejectionLogSinkResponseHandler())
+
+		rc := startConnector(t, builder)
+		cb := newCBAgent(t, env, "live-test")
+		cb.upsert(t, "_default", "_default", docID, []byte(`{"@timestamp":"not-a-valid-date"}`), 0)
+
+		waitFor(t, 30*time.Second, "rejection log captures @timestamp error", func() bool {
+			requireNotPanicked(t, rc)
+			esRefresh(t, es, rejIdx)
+			return esCount(t, es, rejIdx) >= 1
+		})
+		rc.stop(t)
+
+		st, data := esDo(t, es, http.MethodGet, "/"+rejIdx+"/_search", "", "")
+		if st != http.StatusOK {
+			t.Fatalf("search rejection log failed %d: %s", st, data)
+		}
+		var searchRes struct {
+			Hits struct {
+				Hits []struct {
+					Source struct {
+						Error string `json:"Error"`
+					} `json:"_source"`
+				} `json:"hits"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal(data, &searchRes); err != nil || len(searchRes.Hits.Hits) == 0 {
+			t.Fatalf("unexpected search result: err=%v body=%s", err, data)
+		}
+		errText := searchRes.Hits.Hits[0].Source.Error
+		if !strings.Contains(errText, "failed to parse field [@timestamp]") ||
+			!strings.Contains(errText, `"_id":"bad-ts-1"`) ||
+			strings.Contains(errText, "*****@timestamp") {
+			t.Fatalf("rejection log error wiped prose before @timestamp: %q", errText)
+		}
+	})
+
+	t.Run("shutdown_cancel_does_not_ack_or_pollute_handler_and_replays", func(t *testing.T) {
+		for _, conc := range []int{1, 2} {
+			t.Run(fmt.Sprintf("concurrent_%d", conc), func(t *testing.T) {
+				idx := fmt.Sprintf("test-e2e-cancel-replay-%d", conc)
+				grp := fmt.Sprintf("grp-e2e-cancel-replay-%d", conc)
+				docID := fmt.Sprintf("replay-doc-%d", conc)
+				esCreateIndex(t, es, idx, `{}`)
+				t.Cleanup(func() { esDeleteIndex(t, es, idx) })
+
+				var hit503 atomic.Bool
+				busyES := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.Contains(r.URL.Path, "_bulk") {
+						hit503.Store(true)
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error":"overloaded"}`))
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				t.Cleanup(busyES.Close)
+
+				cb := newCBAgent(t, env, "live-test")
+				cb.upsert(t, "_default", "_default", docID, []byte(`{"replayed":true}`), 0)
+
+				handler := &errorRecordingHandler{}
+				cfgBusy := baseLiveConfig(env, grp, 0, config.Elasticsearch{
+					Urls:                   []string{busyES.URL},
+					BatchSizeLimit:         1,
+					BatchTickerDuration:    100 * time.Millisecond,
+					ConcurrentRequest:      conc,
+					CollectionIndexMapping: map[string]string{"_default": idx},
+					Retry: &config.Retry{
+						Enabled:         true,
+						MaxRetries:      10,
+						RetryOnStatus:   []int{503},
+						InitialInterval: 10 * time.Second,
+						MaxInterval:     10 * time.Second,
+					},
+				})
+				filterMapper := func(ev couchbase.Event) []document.ESActionDocument {
+					if !ev.IsMutated || string(ev.Key) != docID {
+						return nil
+					}
+					return []document.ESActionDocument{document.NewIndexActionWithIndexName(idx, ev.Key, ev.Value, nil)}
+				}
+				rcBusy := startConnector(t, dcpelasticsearch.NewConnectorBuilder(cfgBusy).
+					SetMapper(filterMapper).
+					SetSinkResponseHandler(handler))
+
+				waitFor(t, 25*time.Second, "connector hits 503 retry backoff", hit503.Load)
+				time.Sleep(150 * time.Millisecond)
+				rcBusy.stop(t)
+
+				if got := handler.errorCount(); got != 0 {
+					t.Fatalf("expected 0 OnError(context.Canceled) calls on shutdown cancel, got %d", got)
+				}
+
+				// Restart with same groupName pointing at real live ES: unwritten doc MUST replay and index.
+				cfgReal := baseLiveConfig(env, grp, 0, config.Elasticsearch{
+					Username:               env.esUser,
+					Password:               env.esPass,
+					BatchSizeLimit:         10,
+					BatchTickerDuration:    100 * time.Millisecond,
+					ConcurrentRequest:      conc,
+					CollectionIndexMapping: map[string]string{"_default": idx},
+				})
+				rcReal := startConnector(t, dcpelasticsearch.NewConnectorBuilder(cfgReal).SetMapper(filterMapper))
+				waitFor(t, 30*time.Second, "unacked doc replayed into live ES", func() bool {
+					requireNotPanicked(t, rcReal)
+					esRefresh(t, es, idx)
+					st, _ := esGetDoc(t, es, idx, docID, "")
+					return st == http.StatusOK
+				})
+				rcReal.stop(t)
+			})
+		}
+	})
+
+	t.Run("finite_mode_latched_fatal_error_panics_on_exit", func(t *testing.T) {
+		cb := newCBAgent(t, env, "live-test")
+		cb.upsert(t, "_default", "_default", "finite-fail-1", []byte(`{"v":1}`), 0)
+
+		errES := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "_bulk") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"fatal-500"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		t.Cleanup(errES.Close)
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cmdCancel()
+		cmd := exec.CommandContext(cmdCtx, exe, "-test.run=^TestHelper_FiniteFatal$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"GO_DCP_ES_FINITE_HELPER=1",
+			"GO_DCP_ES_ERR_URL="+errES.URL,
+		)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		waitErr := cmd.Run()
+		if waitErr == nil {
+			t.Fatalf("finite mode exited cleanly (status 0) despite fatal HTTP 500 bulk error\noutput:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "fatal-500") {
+			t.Fatalf("expected finite mode panic output to contain fatal-500, got err=%v\noutput:\n%s", waitErr, out.String())
+		}
+		t.Logf("finite mode properly failed with latched fatal-500 error")
+	})
+
+	t.Run("sigterm_bounded_shutdown_when_es_unreachable", func(t *testing.T) {
+		cb := newCBAgent(t, env, "live-test")
+		cb.upsert(t, "_default", "_default", "sigterm-stuck-1", []byte(`{"s":1}`), 0)
+
+		stalled := make(chan struct{})
+		var hitOnce atomic.Bool
+		deadES := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "_bulk") {
+				hitOnce.Store(true)
+			}
+			select {
+			case <-stalled:
+			case <-r.Context().Done():
+			case <-time.After(45 * time.Second):
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(func() {
+			close(stalled)
+			deadES.Close()
+		})
+
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cmdCancel()
+		cmd := exec.CommandContext(cmdCtx, exe, "-test.run=^TestHelper_SIGTERMShutdown$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"GO_DCP_ES_SIGTERM_HELPER=1",
+			"GO_DCP_ES_STALLED_URL="+deadES.URL,
+		)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start SIGTERM helper subprocess: %v", err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+
+		waitFor(t, 20*time.Second, "subprocess attempts stalled ES bulk", hitOnce.Load)
+		sigStart := time.Now()
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatalf("send SIGTERM: %v", err)
+		}
+		waitErr := cmd.Wait()
+		elapsed := time.Since(sigStart)
+		if waitErr != nil {
+			t.Fatalf("SIGTERM helper exited with error after %v: %v\noutput:\n%s", elapsed, waitErr, out.String())
+		}
+		if elapsed > 25*time.Second {
+			t.Fatalf("SIGTERM shutdown exceeded bounded 15s drain timeout: %v", elapsed)
+		}
+		t.Logf("SIGTERM bounded shutdown exited cleanly in %v", elapsed)
+	})
+}
+
+func TestHelper_SIGTERMShutdown(t *testing.T) {
+	if os.Getenv("GO_DCP_ES_SIGTERM_HELPER") != "1" {
+		t.Skip("helper subprocess invoked by TestElasticsearch_E2E_ShutdownAndRejectionSafety")
+	}
+	env := loadTestEnv(t)
+	stalledURL := os.Getenv("GO_DCP_ES_STALLED_URL")
+	cfg := baseLiveConfig(env, "grp-e2e-sigterm-helper", 0, config.Elasticsearch{
+		Urls:                   []string{stalledURL},
+		BatchSizeLimit:         1,
+		BatchTickerDuration:    100 * time.Millisecond,
+		ConcurrentRequest:      2,
+		CollectionIndexMapping: map[string]string{"_default": "any-idx"},
+	})
+	cfg.Elasticsearch.MaxRetries = 0 // ApplyDefaults -> math.MaxInt
+
+	conn, err := dcpelasticsearch.NewConnectorBuilder(cfg).Build()
+	if err != nil {
+		t.Fatalf("build connector: %v", err)
+	}
+	defer conn.Close()
+	conn.Start()
+}
+
+func TestHelper_FiniteFatal(t *testing.T) {
+	if os.Getenv("GO_DCP_ES_FINITE_HELPER") != "1" {
+		t.Skip("helper subprocess invoked by TestElasticsearch_E2E_ShutdownAndRejectionSafety")
+	}
+	env := loadTestEnv(t)
+	errURL := os.Getenv("GO_DCP_ES_ERR_URL")
+	cfg := baseLiveConfig(env, "grp-e2e-finite-fatal", 0, config.Elasticsearch{
+		Urls:                   []string{errURL},
+		MaxRetries:             1,
+		BatchSizeLimit:         10000,
+		BatchTickerDuration:    30 * time.Second,
+		ConcurrentRequest:      4,
+		CollectionIndexMapping: map[string]string{"_default": "any-idx"},
+	})
+	cfg.Dcp.Dcp.Mode = dcpConfig.DcpModeFinite
+
+	conn, err := dcpelasticsearch.NewConnectorBuilder(cfg).
+		SetMapper(func(ev couchbase.Event) []document.ESActionDocument {
+			if !ev.IsMutated || string(ev.Key) != "finite-fail-1" {
+				return nil
+			}
+			return []document.ESActionDocument{document.NewIndexAction(ev.Key, ev.Value, nil)}
+		}).Build()
+	if err != nil {
+		t.Fatalf("build finite connector: %v", err)
+	}
+	defer conn.Close()
+	conn.Start()
 }
