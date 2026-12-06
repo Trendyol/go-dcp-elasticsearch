@@ -47,15 +47,39 @@ func buildTLSConfig(cfg *config.TLS) (*tls.Config, error) {
 	return tlsConfig, nil
 }
 
+var (
+	pemBeginMarker = []byte("-----BEGIN ")
+	pemEndMarker   = []byte("-----END ")
+)
+
+func trimPEMLeadingCommentsAndSpace(data []byte) []byte {
+	for {
+		data = bytes.TrimLeft(data, " \t\r\n")
+		if !bytes.HasPrefix(data, []byte("#")) {
+			return data
+		}
+		nl := bytes.IndexByte(data, '\n')
+		if nl < 0 {
+			return nil
+		}
+		data = data[nl+1:]
+	}
+}
+
 func parseCACertPool(pemBytes []byte) (*x509.CertPool, error) {
 	caPool := x509.NewCertPool()
-	rest := bytes.TrimSpace(pemBytes)
+	rest := trimPEMLeadingCommentsAndSpace(pemBytes)
 	count := 0
 	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		block, nextRest := pem.Decode(rest)
 		if block == nil {
 			return nil, errors.New("failed to append CA cert: invalid PEM data")
+		}
+		// pem.Decode silently skips malformed leading/middle PEM blocks when a valid
+		// block follows; verify the consumed slice held exactly one BEGIN/END pair.
+		consumed := rest[:len(rest)-len(nextRest)]
+		if bytes.Count(consumed, pemBeginMarker) != 1 || bytes.Count(consumed, pemEndMarker) != 1 {
+			return nil, errors.New("failed to append CA cert: malformed PEM block in CA bundle")
 		}
 		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
 			return nil, fmt.Errorf("failed to append CA cert: unexpected PEM block %q", block.Type)
@@ -66,7 +90,7 @@ func parseCACertPool(pemBytes []byte) (*x509.CertPool, error) {
 		}
 		caPool.AddCert(cert)
 		count++
-		rest = bytes.TrimSpace(rest)
+		rest = trimPEMLeadingCommentsAndSpace(nextRest)
 	}
 	if count == 0 {
 		return nil, errors.New("failed to append CA cert")

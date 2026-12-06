@@ -1483,9 +1483,11 @@ func TestElasticsearch_E2E_ShutdownAndRejectionSafety(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start SIGTERM helper subprocess: %v", err)
 		}
+		waited := false
 		t.Cleanup(func() {
-			if cmd.Process != nil {
+			if !waited && cmd.Process != nil {
 				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
 			}
 		})
 
@@ -1495,6 +1497,7 @@ func TestElasticsearch_E2E_ShutdownAndRejectionSafety(t *testing.T) {
 			t.Fatalf("send SIGTERM: %v", err)
 		}
 		waitErr := cmd.Wait()
+		waited = true
 		elapsed := time.Since(sigStart)
 		if waitErr != nil {
 			t.Fatalf("SIGTERM helper exited with error after %v: %v\noutput:\n%s", elapsed, waitErr, out.String())

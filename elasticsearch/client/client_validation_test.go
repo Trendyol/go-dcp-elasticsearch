@@ -73,6 +73,28 @@ func TestClient_SeedValidationAndCredentialRedaction(t *testing.T) {
 	if !zClient.pool.allowLinkLocal {
 		t.Fatal("expected allowLinkLocal=true for link-local IPv6 zone seed")
 	}
+	// fasthttp lowercases u.host to enp1s0; resolveSeedHostPort must match and restore enP1s0.
+	if resolved, ok := zClient.pool.resolveSeedHostPort("[fe80::1%enp1s0]:9200"); !ok || resolved != "[fe80::1%enP1s0]:9200" {
+		t.Fatalf("expected restored mixed-case IPv6 zone dial addr, got ok=%t resolved=%q", ok, resolved)
+	}
+	if _, err := NewClient(Config{Addresses: []string{"http://[fe80::1%25a%25b]:9200"}}); err == nil {
+		t.Fatal("expected error for embedded %25 inside IPv6 zone ID")
+	}
+
+	// Per-node distinct auth preserved on discovery when seed omits default port or uses non-canonical IPv6.
+	authPool, err := newNodePool([]string{
+		"https://u1:p1@10.0.0.1",
+		"https://u2:p2@[2001:0db8::1]:9200",
+	}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authPool.seedAuths["https://10.0.0.1:443"] != encodeBasicAuth("u1", "p1") {
+		t.Fatalf("missing canonical explicit-port auth for default-port seed: %+v", authPool.seedAuths)
+	}
+	if authPool.seedAuths["https://[2001:db8::1]:9200"] != encodeBasicAuth("u2", "p2") {
+		t.Fatalf("missing canonical IPv6 auth for non-canonical seed: %+v", authPool.seedAuths)
+	}
 
 	// NewElasticClientFromElasticsearch disables client-level retries only on bulk
 	// endpoints when Retry.Enabled=true, keeping retries active for non-bulk calls
@@ -208,6 +230,16 @@ func TestClient_TLSMinVersionAndPartialMTLS(t *testing.T) {
 	if _, err := buildTLSConfig(&config.TLS{CaCert: keyBundle}); err == nil {
 		t.Fatal("expected error for unexpected PRIVATE KEY block in CaCert")
 	}
+	// Corrupted leading PEM block before a valid cert must also be rejected (pem.Decode skips it otherwise).
+	leadingCorrupt := append([]byte("-----BEGIN CERTIFICATE-----\n!!!bad-base64!!!\n-----END CERTIFICATE-----\n"), validPEM...)
+	if _, err := buildTLSConfig(&config.TLS{CaCert: leadingCorrupt}); err == nil {
+		t.Fatal("expected error for corrupted leading CA cert block")
+	}
+	// Leading and trailing # comments around valid certs are accepted.
+	commented := append(append([]byte("# Root CA bundle\n"), validPEM...), []byte("\n# End of bundle\n")...)
+	if _, err := buildTLSConfig(&config.TLS{CaCert: commented}); err != nil {
+		t.Fatalf("expected # comments in CA bundle accepted, got %v", err)
+	}
 }
 
 func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
@@ -223,6 +255,9 @@ func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
 		"0.0.0.0:9200",
 		"[::]:9200",
 		"169.254.169.254:80",
+		"[fd00:ec2::254]:80",
+		"100.100.100.200:80",
+		"0.0.0.1:9200",
 		"[fe80::1]:9200",
 		"[fe80::1%25eth0]:80",
 		"[::ffff:169.254.169.254%25eth0]:80",
@@ -330,6 +365,47 @@ func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
 	}
 	if got := rotClient.URLs(); len(got) != 1 || got[0] != "http://10.0.0.20:9200" {
 		t.Fatalf("expected pool recovered via seed fallback, got %v", got)
+	}
+
+	// DiscoverNodes reserves timeout budget for fallbackSeeds even when active discovered nodes stall.
+	stallRelease := make(chan struct{})
+	defer close(stallRelease)
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-stallRelease:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+	}))
+	defer stallSrv.Close()
+	stallHost := strings.TrimPrefix(stallSrv.URL, "http://")
+
+	var seedPhase atomic.Int32
+	seedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if seedPhase.Load() == 0 {
+			_, _ = w.Write([]byte(`{"nodes":{"s":{"roles":["data"],"http":{"publish_address":"` + stallHost + `"}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"nodes":{"ok":{"roles":["data"],"http":{"publish_address":"10.0.0.99:9200"}}}}`))
+	}))
+	defer seedSrv.Close()
+
+	fbClient, err := NewClient(Config{Addresses: []string{seedSrv.URL}, DisableRetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fbClient.Close()
+	if err := fbClient.DiscoverNodes(context.Background()); err != nil {
+		t.Fatalf("initial discovery failed: %v", err)
+	}
+	seedPhase.Store(1)
+	discCtx, discCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer discCancel()
+	if err := fbClient.DiscoverNodes(discCtx); err != nil {
+		t.Fatalf("fallback seed discovery starved by stalling active node: %v", err)
+	}
+	if got := fbClient.URLs(); len(got) != 1 || got[0] != "http://10.0.0.99:9200" {
+		t.Fatalf("expected recovery to 10.0.0.99:9200, got %v", got)
 	}
 
 	// Each seed queried at most once when one fails with 403 and error body is truncated.
@@ -566,6 +642,36 @@ func TestClient_MethodPathValidationResponseLimitGzipAndCancel(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("fasthttp did not honor ctx.Done() promptly: %v", time.Since(start))
+	}
+
+	// Real fasthttp path decompresses x-gzip and comma-padded gzip without ErrContentEncodingUnsupported.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(`{"ok":"xgzip"}`))
+	_ = gw.Close()
+	gzPayload := gzBuf.Bytes()
+	for _, ce := range []string{"x-gzip", ", gzip"} {
+		t.Run("fasthttp_ce_"+ce, func(t *testing.T) {
+			gzSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", ce)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(gzPayload)
+			}))
+			defer gzSrv.Close()
+			gc, err := NewClient(Config{Addresses: []string{gzSrv.URL}, DisableRetry: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gc.Close()
+			resp, err := gc.Info(context.Background())
+			if err != nil {
+				t.Fatalf("fasthttp failed on Content-Encoding %q: %v", ce, err)
+			}
+			defer resp.Body.Close()
+			if string(resp.raw) != `{"ok":"xgzip"}` {
+				t.Fatalf("unexpected gunzipped body for %q: %q", ce, resp.raw)
+			}
+		})
 	}
 }
 

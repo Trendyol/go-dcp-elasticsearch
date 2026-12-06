@@ -75,7 +75,8 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 	cfgWithSecrets.Dcp.Hosts = []string{"couchbase://cbuser:cbhostpw@cb.internal:11210"}
 	cfgWithSecrets.Dcp.Metadata.Config = map[string]string{
 		"password": "cbmetapassword",
-		"hosts":    "couchbase://u:cbmetahostpw@cb2.internal:11210",
+		"hosts":    "http://u1:hostpw1@n1.internal:8091,http://u2:hostpw2@n2.internal:8091",
+		"endpoint": "https://admin:endptpw@cb3.internal:18091?token=endpttok",
 		"bucket":   "checkpoint",
 	}
 	stdCfg, err := json.Marshal(cfgWithSecrets)
@@ -98,12 +99,16 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 		for _, secret := range []string{
 			"SECRET-CA-PEM", "SECRET-CERT-PEM", "SECRET-PRIVATE-KEY-PEM",
 			"esurlpw", "estokpw", "esbodypassword", "clusterurlpw", "clusterbodypw",
-			"dcppassword", "dcpapitoken", "cbhostpw", "cbmetapassword", "cbmetahostpw",
+			"dcppassword", "dcpapitoken", "cbhostpw", "cbmetapassword",
+			"hostpw1", "hostpw2", "endptpw", "endpttok",
 		} {
 			if strings.Contains(out, secret) {
 				t.Fatalf("JSON marshal leaked secret %q in %s", secret, out)
 			}
 		}
+	}
+	if !strings.Contains(string(stdCfg), "n1.internal:8091") || !strings.Contains(string(stdCfg), "n2.internal:8091") {
+		t.Fatalf("multi-host Metadata.Config.hosts corrupted: %s", stdCfg)
 	}
 
 	// SanitizeURLCredentialsInText preserves normal prose while redacting embedded URLs.
@@ -124,6 +129,28 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 	piped := `see|https://admin:PIPEPW@es2.local/x`
 	if got := SanitizeURLCredentialsInText(piped); strings.Contains(got, "PIPEPW") {
 		t.Fatalf("leaked piped URL secret: %q", got)
+	}
+
+	// RFC 3986 userinfo sub-delims (',', '\'', ')') in passwords must be redacted without leaking.
+	for _, sample := range []string{
+		`dial https://admin:foo,bar@es.example.com:9200 failed`,
+		`dial 'https://admin:p'w@es.example.com:9200' failed`,
+		`dial (https://admin:p)w@es.example.com:9200) failed`,
+		`https://a:pw1@es1:9200,https://b:pw2@es2:9200`,
+	} {
+		got := SanitizeURLCredentialsInText(sample)
+		for _, secret := range []string{"foo,bar", "p'w", "p)w", "pw1", "pw2"} {
+			if strings.Contains(got, secret) {
+				t.Fatalf("leaked sub-delim secret %q from %q -> %q", secret, sample, got)
+			}
+		}
+	}
+	// Prefix with '_' before scheme preserves prefix; %q escaped quote preserves trailing '\'.
+	if got := SanitizeURLCredentialsInText(`url_http://u:pw@host:9200`); got != `url_http://*****@host:9200` {
+		t.Fatalf("unexpected underscore prefix handling: %q", got)
+	}
+	if got := SanitizeURLCredentialsInText(`\"http://host:9200?token=secret\"`); !strings.HasSuffix(got, `\"`) || strings.Contains(got, "secret") {
+		t.Fatalf("escaped closing quote corrupted: %q", got)
 	}
 }
 
@@ -318,10 +345,15 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 		}
 	}
 
-	// RFC 6874 IPv6 zone ID seed URL must validate cleanly.
+	// RFC 6874 IPv6 zone ID seed URL must validate cleanly; embedded %25 inside zone rejected.
 	ipv6Cfg := base()
 	ipv6Cfg.Elasticsearch.Urls = []string{"http://[fe80::1%25enP1s0]:9200"}
 	if err := ipv6Cfg.Validate(); err != nil {
 		t.Fatalf("expected valid IPv6 zone seed URL, got %v", err)
+	}
+	badZoneCfg := base()
+	badZoneCfg.Elasticsearch.Urls = []string{"http://[fe80::1%25a%25b]:9200"}
+	if err := badZoneCfg.Validate(); err == nil {
+		t.Fatal("expected error for embedded %25 inside IPv6 zone ID")
 	}
 }

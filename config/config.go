@@ -54,7 +54,7 @@ type Elasticsearch struct {
 	Clusters                  map[string]Elasticsearch `yaml:"clusters"`
 	RejectionLog              RejectionLog             `yaml:"rejectionLog"`
 	Username                  string                   `yaml:"username"`
-	//nolint:gosec // Non-empty Password is redacted to "*****" in Elasticsearch.MarshalJSON, String, and LogValue.
+	// Non-empty Password is redacted to "*****" in Elasticsearch.MarshalJSON, String, and LogValue.
 	Password                    string        `yaml:"password"`
 	TypeName                    string        `yaml:"typeName"`
 	Urls                        []string      `yaml:"urls"`
@@ -173,41 +173,84 @@ func SanitizeURLs(urls []string) []string {
 
 func isURLSchemeByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == '_'
+		(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
 }
 
-func isASCIIAlpha(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-func isURLTokenStopByte(c byte) bool {
-	if c <= 0x20 || c == 0x7f {
-		return true
+func findURLSchemeStart(text string, minStart, sep int) (int, bool) {
+	const nsServer = "ns_server"
+	if sep-minStart >= len(nsServer) && strings.EqualFold(text[sep-len(nsServer):sep], nsServer) {
+		cand := sep - len(nsServer)
+		if cand == minStart || (!isURLSchemeByte(text[cand-1]) && text[cand-1] != '_') {
+			return cand, true
+		}
 	}
-	switch c {
-	case '"', '\'', '`', '<', '>', '|', ')', '}', ',':
-		return true
-	default:
-		return false
-	}
-}
-
-func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end int, ok bool) {
-	start = sep
+	start := sep
 	for start > minStart && isURLSchemeByte(text[start-1]) {
 		start--
 	}
 	for start < sep && !isASCIIAlpha(text[start]) {
 		start++
 	}
-	if start == sep {
+	return start, start < sep
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isHardURLStopByte(c byte) bool {
+	if c <= 0x20 || c == 0x7f {
+		return true
+	}
+	switch c {
+	case '"', '`', '<', '>', '|':
+		return true
+	default:
+		return false
+	}
+}
+
+func isSoftURLStopByte(c byte) bool {
+	switch c {
+	case ',', '\'', ')', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+// hasAuthorityAtAhead reports whether an unescaped '@' appears after idx before any
+// hard URL boundary or another "://" scheme separator, allowing RFC 3986 userinfo
+// sub-delims (',', '\”, ')') inside passwords to remain part of the URL token.
+func hasAuthorityAtAhead(text string, idx int) bool {
+	for i := idx + 1; i < len(text); i++ {
+		c := text[i]
+		if isHardURLStopByte(c) {
+			return false
+		}
+		if c == '@' {
+			return true
+		}
+		if c == ':' && i+2 < len(text) && text[i+1] == '/' && text[i+2] == '/' {
+			return false
+		}
+	}
+	return false
+}
+
+func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end int, ok bool) {
+	start, ok = findURLSchemeStart(text, minStart, sep)
+	if !ok {
 		return 0, 0, 0, false
 	}
 	end = sep + 3
 	bracketDepth := 0
 	for end < len(text) {
 		c := text[end]
-		if isURLTokenStopByte(c) {
+		if isHardURLStopByte(c) {
+			break
+		}
+		if isSoftURLStopByte(c) && !hasAuthorityAtAhead(text, end) {
 			break
 		}
 		if c == '[' {
@@ -221,6 +264,10 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 		end++
 	}
 	tokenEnd = end
+	// Preserve escaping backslash right before '"' in %q-formatted Go error strings.
+	if tokenEnd > sep+3 && end < len(text) && text[end] == '"' && text[tokenEnd-1] == '\\' {
+		tokenEnd--
+	}
 	for tokenEnd > sep+3 {
 		last := text[tokenEnd-1]
 		if last != ':' && last != '.' && last != ';' {
@@ -297,7 +344,9 @@ func redactSensitiveStringMap(m map[string]string) map[string]string {
 		case config.IsSensitiveKey(k) && v != "":
 			out[k] = redactedSecret
 		case strings.EqualFold(k, "hosts") && v != "":
-			out[k] = config.SanitizeURLCredentials(v)
+			out[k] = config.SanitizeHostListString(v)
+		case strings.Contains(v, "://"):
+			out[k] = SanitizeURLCredentialsInText(v)
 		}
 	}
 	return out
@@ -811,7 +860,7 @@ func validateSeedURLHostPort(prefix string, u *url.URL, sanitized string) error 
 	}
 	if ipPart, zone, hasZone := strings.Cut(host, "%"); hasZone {
 		addr, pErr := netip.ParseAddr(ipPart)
-		if pErr != nil || !addr.Is6() || zone == "" {
+		if pErr != nil || !addr.Is6() || zone == "" || strings.ContainsRune(zone, '%') {
 			return fmt.Errorf("%s.urls: invalid IPv6 zone host in %q", prefix, sanitized)
 		}
 	}

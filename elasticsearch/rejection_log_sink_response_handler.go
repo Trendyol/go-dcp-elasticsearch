@@ -194,7 +194,7 @@ func (crh *RejectionLogSinkResponseHandler) indexRejectionWithRetry(reqCtx conte
 }
 
 func formatRejectionLogResponse(resp *client.Response) string {
-	return truncateString(resp.String(), maxRejectionLogRespPreviewBytes)
+	return resp.Preview(maxRejectionLogRespPreviewBytes)
 }
 
 func (crh *RejectionLogSinkResponseHandler) OnBeforeBulk(_ *SinkResponseHandlerBulkContext) {}

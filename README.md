@@ -279,8 +279,10 @@ cluster under `elasticsearch.clusters` may declare its own `retry` block. A name
 a copy of the default cluster's** resolved retry settings. A transient failure is retried only against the cluster that
 produced it.
 
-When retry is enabled on a cluster, the client's own transport-level retry/failover loop is disabled
-(`DisableRetry: true`) for that cluster so all retry/backoff behavior is governed in one place.
+When retry is enabled on a cluster, client-level retries are disabled only on bulk endpoints (`Bulk`, `BulkWithContext`,
+`BulkSlices`, and `BulkSlicesOnce`) for that cluster so selective bulk retry/backoff behavior is governed in one place,
+while non-bulk calls sharing the client (such as `RejectionLogSinkResponseHandler` or mapper lookups) retain client
+retry and failover semantics.
 
 ```yaml
 elasticsearch:

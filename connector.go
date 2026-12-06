@@ -90,6 +90,7 @@ type connector struct {
 	drainTimerOnce       sync.Once
 	drainTimerStopped    bool
 	closeOnce            sync.Once
+	shuttingDown         atomic.Bool
 	started              bool
 	closing              bool
 }
@@ -197,6 +198,7 @@ func (c *connector) stopShutdownDrainTimer() {
 }
 
 func (c *connector) beginShutdown() {
+	c.shuttingDown.Store(true)
 	c.stopCommitWaiter()
 	if c.bulk != nil {
 		c.bulk.SetStopping(true)
@@ -541,7 +543,10 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 		return nil, err
 	}
 
-	conn.dcp.SetEventHandler(&DcpEventHandler{bulk: conn.bulk})
+	conn.dcp.SetEventHandler(&DcpEventHandler{
+		bulk:           conn.bulk,
+		isShuttingDown: conn.shuttingDown.Load,
+	})
 	// Wrap the metric collector with Close() so go-dcp's dcp.close() invokes
 	// conn.beginShutdown() unconditionally at the start of SIGTERM/SIGINT/SIGABRT
 	// or healthcheck shutdown (even when API.Disabled is true and before

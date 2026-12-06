@@ -103,11 +103,12 @@ Constructors:
 
 * `client.NewClient(cfg client.Config) (*client.Client, error)` (accepts optional `Transport http.RoundTripper` for unit-test stubbing)
 * `client.NewElasticClient(cfg *config.Config) (*client.Client, error)`
-* `client.NewElasticClientFromElasticsearch(es *config.Elasticsearch) (*client.Client, error)` — builds a `Client` with client-level retries intact for non-bulk callers (selective bulk retries use `BulkSlicesOnce`).
+* `client.NewElasticClientFromElasticsearch(es *config.Elasticsearch) (*client.Client, error)` — when `es.Retry.Enabled` is `true`, disables client-level retries only on bulk endpoints (`Bulk`, `BulkWithContext`, `BulkSlices`) while preserving client retries/failover for non-bulk calls (and selective bulk retries call `BulkSlicesOnce`).
 
 Methods on `*client.Client`:
 
 * `Bulk(body io.Reader) (*Response, error)` / `BulkWithContext(ctx, body)` / `BulkSlices(ctx, slices [][]byte)` / `BulkSlicesOnce(ctx, slices [][]byte)` — `POST /_bulk?filter_path=errors,items.*.status,items.*.error,items.*._id,items.*._index` (`application/x-ndjson`; `BulkSlices` assembles into one pre-sized pooled buffer without per-slice `io.Reader` overhead; `BulkSlicesOnce` runs a single HTTP attempt without client-level retry)
+* `Response.Preview(maxBytes int) string` — UTF-8-safe bounded status/body preview for error logs and panics
 * `Index(ctx, index, docID string, body io.Reader, refresh string) (*Response, error)` — `POST /<index>/_doc` or `PUT /<index>/_doc/<docID>`
 * `IndicesExists(ctx, index string) (*Response, error)` — `HEAD /<index>`
 * `IndicesCreate(ctx, index string, body io.Reader) (*Response, error)` — `PUT /<index>`
@@ -156,6 +157,6 @@ sequenceDiagram
 
 `elasticsearch/client` provides a compact, native `fasthttp` Elasticsearch client compatible with Elasticsearch `7.x`,
 `8.x`, and `9.x`, featuring round-robin pooling, dead-node backoff/failover, `/_nodes/http` auto-discovery, gzip
-compression, TLS/mTLS, Basic Auth, clean goroutine shutdown, and `DisableRetry` coordination with the bulk retry layer.
+compression, TLS/mTLS, Basic Auth, SSRF-hardened discovery and dial-time IP checks, clean goroutine shutdown, and bulk-only retry coordination with the selective bulk retry layer.
 
 [Next Chapter: Sink Response Handler](08_sink_response_handler_.md)

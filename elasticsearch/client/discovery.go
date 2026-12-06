@@ -52,13 +52,17 @@ type node struct {
 	failures   int
 }
 
-var ipv4BroadcastAddr = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+var (
+	ipv4BroadcastAddr   = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	alibabaMetadataAddr = netip.AddrFrom4([4]byte{100, 100, 100, 200})
+	awsIMDSv6Addr       = netip.MustParseAddr("fd00:ec2::254")
+)
 
 type nodePool struct {
 	mu               sync.Mutex
 	nodes            []*node
 	seeds            []*node
-	seedHosts        map[string]struct{}
+	seedHosts        map[string]string // lowercased dialHostPort -> original case-preserved dialHostPort
 	seedAuths        map[string]string
 	next             int
 	now              func() time.Time
@@ -74,8 +78,8 @@ func newNodePool(addresses []string, defaultAuth string, requireTLS bool) (*node
 	}
 	nodes := make([]*node, 0, len(addresses))
 	seen := make(map[string]struct{}, len(addresses))
-	seedHosts := make(map[string]struct{}, len(addresses))
-	seedAuths := make(map[string]string, len(addresses))
+	seedHosts := make(map[string]string, len(addresses))
+	seedAuths := make(map[string]string, len(addresses)*2)
 	var (
 		hasHTTP        bool
 		hasHTTPS       bool
@@ -113,12 +117,20 @@ func newNodePool(addresses []string, defaultAuth string, requireTLS bool) (*node
 		} else if parsed.node.authHeader != firstAuth {
 			distinctAuths = true
 		}
-		seedHosts[parsed.dialHostPort] = struct{}{}
+		lowerDial := strings.ToLower(parsed.dialHostPort)
+		if _, exists := seedHosts[lowerDial]; !exists {
+			seedHosts[lowerDial] = parsed.dialHostPort
+		}
 		if _, dup := seen[parsed.node.baseURL]; dup {
 			continue
 		}
 		seen[parsed.node.baseURL] = struct{}{}
 		seedAuths[parsed.node.baseURL] = parsed.node.authHeader
+		if parsed.canonicalURL != "" {
+			if _, exists := seedAuths[parsed.canonicalURL]; !exists {
+				seedAuths[parsed.canonicalURL] = parsed.node.authHeader
+			}
+		}
 		nodes = append(nodes, parsed.node)
 	}
 	seeds := make([]*node, len(nodes))
@@ -136,21 +148,35 @@ func newNodePool(addresses []string, defaultAuth string, requireTLS bool) (*node
 	}, nil
 }
 
-func (p *nodePool) isSeedHostPort(addr string) bool {
+func (p *nodePool) resolveSeedHostPort(addr string) (string, bool) {
 	if p == nil || len(p.seedHosts) == 0 {
-		return false
+		return "", false
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return false
+		return "", false
 	}
-	ipPart, zone, hasZone := strings.Cut(host, "%")
-	keyHost := strings.ToLower(ipPart)
-	if hasZone {
-		keyHost += "%" + zone
+	resolved, ok := p.seedHosts[strings.ToLower(net.JoinHostPort(host, port))]
+	return resolved, ok
+}
+
+func (p *nodePool) countPendingFallbackSeeds() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.seeds) == 0 {
+		return 0
 	}
-	_, ok := p.seedHosts[net.JoinHostPort(keyHost, port)]
-	return ok
+	active := make(map[string]struct{}, len(p.nodes))
+	for _, n := range p.nodes {
+		active[n.baseURL] = struct{}{}
+	}
+	pending := 0
+	for _, s := range p.seeds {
+		if _, ok := active[s.baseURL]; !ok {
+			pending++
+		}
+	}
+	return pending
 }
 
 func (p *nodePool) discoveredDialControl(_, address string, _ syscall.RawConn) error {
@@ -176,7 +202,11 @@ func isAllowedDiscoveredAddr(addr netip.Addr, allowLinkLocal, allowLoopback bool
 	if u.IsUnspecified() || u.IsMulticast() || u == ipv4BroadcastAddr {
 		return false
 	}
-	if !allowLinkLocal && isLinkLocalAddr(u) {
+	// Reject RFC 1122 "this network" 0.0.0.0/8 unconditionally.
+	if u.Is4() && u.As4()[0] == 0 {
+		return false
+	}
+	if !allowLinkLocal && (isLinkLocalAddr(u) || u == awsIMDSv6Addr || u == alibabaMetadataAddr) {
 		return false
 	}
 	if !allowLoopback && u.IsLoopback() {
@@ -213,6 +243,7 @@ type parsedSeed struct {
 	addr         netip.Addr
 	hostLower    string
 	dialHostPort string
+	canonicalURL string
 }
 
 func validateSeedHostPort(u *url.URL, scheme, sanitized string) (
@@ -237,7 +268,7 @@ func validateSeedHostPort(u *url.URL, scheme, sanitized string) (
 	dialHost := hostLower
 	if hasZone {
 		parsed, pErr := netip.ParseAddr(ipPart)
-		if pErr != nil || !parsed.Is6() || zone == "" {
+		if pErr != nil || !parsed.Is6() || zone == "" || strings.ContainsRune(zone, '%') {
 			return "", "", "", netip.Addr{}, fmt.Errorf("elasticsearch client: invalid IPv6 zone host in address %q", sanitized)
 		}
 		addr = parsed.WithZone(zone)
@@ -307,6 +338,16 @@ func parseSeedURL(raw, defaultAuth string, requireTLS bool) (parsedSeed, error) 
 	}
 	basePath := strings.TrimRight(u.EscapedPath(), "/")
 	baseURL := scheme + "://" + normalizedHost + basePath
+	canonicalURL := baseURL
+	if _, port, sErr := net.SplitHostPort(dialHostPort); sErr == nil {
+		canonHost := hostLower
+		if hostAddr.IsValid() && hostAddr.Zone() == "" {
+			canonHost = hostAddr.Unmap().String()
+		}
+		if hostAddr.Zone() == "" {
+			canonicalURL = scheme + "://" + net.JoinHostPort(canonHost, port) + basePath
+		}
+	}
 	return parsedSeed{
 		node: &node{
 			baseURL:    baseURL,
@@ -317,6 +358,7 @@ func parseSeedURL(raw, defaultAuth string, requireTLS bool) (parsedSeed, error) 
 		addr:         hostAddr,
 		hostLower:    hostLower,
 		dialHostPort: dialHostPort,
+		canonicalURL: canonicalURL,
 	}, nil
 }
 
@@ -474,6 +516,9 @@ func (c *Client) DiscoverNodes(ctx context.Context) error {
 
 	tried := make(map[*node]struct{}, attempts)
 	triedURLs := make(map[string]struct{}, attempts)
+	// Account for untried initial seeds when budgeting per-node timeouts so
+	// blackholed or stalling discovered nodes cannot starve seed fallback.
+	pendingFallbacks := c.pool.countPendingFallbackSeeds()
 	var lastErr error
 	for i := range attempts {
 		if err := c.checkCanceled(ctx); err != nil {
@@ -486,7 +531,7 @@ func (c *Client) DiscoverNodes(ctx context.Context) error {
 		tried[seed] = struct{}{}
 		triedURLs[seed.baseURL] = struct{}{}
 
-		attemptCtx, attemptCancel := perNodeDiscoveryContext(ctx, attempts-i)
+		attemptCtx, attemptCancel := perNodeDiscoveryContext(ctx, (attempts-i)+pendingFallbacks)
 		discovered, err := c.discoverFromNode(attemptCtx, ctx, seed)
 		attemptCancel()
 		if err != nil {
@@ -541,10 +586,7 @@ func perNodeDiscoveryContext(parent context.Context, remaining int) (context.Con
 		return parent, func() {}
 	}
 	share := left / time.Duration(remaining)
-	if share < time.Second && left >= time.Second {
-		share = time.Second
-	}
-	if share >= left {
+	if share <= 0 || share >= left {
 		return parent, func() {}
 	}
 	return context.WithTimeout(parent, share)
@@ -556,7 +598,7 @@ func (c *Client) discoverFromNode(attemptCtx, parentCtx context.Context, seed *n
 	}
 	resp, err := c.doWithNode(attemptCtx, seed, http.MethodGet, discoveryPath, discoveryQuery, nil, "", false)
 	if err != nil {
-		if c.checkCanceled(parentCtx) == nil && !errors.Is(err, fasthttp.ErrNoFreeConns) {
+		if c.checkCanceled(parentCtx) == nil && !errors.Is(err, fasthttp.ErrNoFreeConns) && !isNonRetryableResponseError(err) {
 			c.pool.markFailure(seed)
 		}
 		return nil, sanitizeError(err)

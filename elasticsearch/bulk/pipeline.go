@@ -432,7 +432,7 @@ func (p *bulkPipeline) drain(repanic bool) any {
 func (p *bulkPipeline) takeFatal() any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.waitWorkersIdleLocked()
+	p.waitIdleLocked()
 	if p.fatalErr == nil {
 		return nil
 	}

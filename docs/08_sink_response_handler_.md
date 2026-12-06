@@ -15,7 +15,9 @@ Understanding what happens when a bulk request fails is critical for reliability
   (`Close()` drains safely without double-panicking). When `concurrentRequest <= 1`, `flushLocked()` resets the batch,
   releases `flushLock`, and panics immediately.
 * **`SinkResponseHandler` registered:** Each item outcome is passed to `OnSuccess` or `OnError` (once per item, after
-  any retries finish). The batch does **not** panic and proceeds to `OnAfterBulk`, `Ack()`, and `Commit()`.
+  any retries finish). The batch does **not** panic and proceeds to `OnAfterBulk`, `Ack()`, and `Commit()`. On shutdown
+  cancellation (`context.Canceled`), `finalizeProcess`, `OnError`, `OnAfterBulk`, `Ack()`, and `Commit()` are all skipped
+  so unwritten batches replay safely on restart.
 * **HTTP `401 Unauthorized`:** Always logs and **panics immediately**, whether or not a handler is registered.
 
 ## The `SinkResponseHandler` Interface
@@ -34,8 +36,9 @@ func (b *BatchItem) MarkSkipped() {
 }
 
 type SinkResponseHandlerContext struct {
-	Action *document.ESActionDocument
-	Err    error
+	Context context.Context
+	Action  *document.ESActionDocument
+	Err     error
 }
 
 type SinkResponseHandlerBulkContext struct {
@@ -147,22 +150,27 @@ connector, err := dcpelasticsearch.NewConnectorBuilder("config.yml").
 
 Behavior notes:
 
-* `OnInit` resolves the target `*client.Client` from `ctx.ElasticsearchClients` using
+* `OnInit` resolves the target `*client.Client` from `ctx.ElasticsearchClients` (a cloned map) using
   `config.NormalizeClusterKey(targetCluster)` (falling back to `ctx.ElasticsearchClient`). It calls `IndicesExists`
-  (`HEAD /<index>`) and `IndicesCreate` (`PUT /<index>`) on HTTP `404`. Errors during the existence check or index
-  creation log and **panic**.
-* `OnError` marshals a `RejectionLog` document (`Index`, `DocumentID`, `Action`, `Error`, and optionally `Source`) and
-  calls `Index` (`POST /<index>/_doc?refresh=false`). Marshal or write errors log and **panic**.
+  (`HEAD /<index>`) and `IndicesCreate` (`PUT /<index>`) on HTTP `404` with a `30s` timeout, treating HTTP `400`
+  `resource_already_exists_exception` as benign during concurrent replica startup. Other errors log (with bounded
+  response previews) and **panic**.
+* `OnError` derives its `30s` timeout from `ctx.Context` (falling back to `context.Background()` so shutdown aborts
+  promptly), redacts embedded URL credentials via `config.SanitizeURLCredentialsInText` (preserving normal prose like
+  `[@timestamp]` and emails), truncates `Error` to `64 KiB` and optional `Source` to `1 MiB`, marshals `RejectionLog`,
+  and calls `Index` (`POST /<index>/_doc?refresh=false`) with up to 3 bounded retries on HTTP `429` (plus the client's
+  retry/failover loop on `502`/`503`/`504` and transport errors). Marshal or write errors log and **panic**.
 * `OnSuccess`, `OnBeforeBulk`, and `OnAfterBulk` are no-ops.
 
 ## How `Bulk.finalizeProcess` Calls the Handler
 
 ```go
 // Simplified snippet from elasticsearch/bulk/bulk.go
-func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorData map[string]string) {
+func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorData map[int]string) {
 	if len(batchActions) == 0 {
 		return
 	}
+	reqCtx := b.requestContext()
 	if len(errorData) == 0 {
 		b.LockMetrics()
 		for _, action := range batchActions {
@@ -171,24 +179,23 @@ func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorD
 		b.UnlockMetrics()
 		if b.sinkResponseHandler != nil {
 			for _, action := range batchActions {
-				b.sinkResponseHandler.OnSuccess(&dcpElasticsearch.SinkResponseHandlerContext{Action: action})
+				actionCopy := *action
+				b.sinkResponseHandler.OnSuccess(&dcpElasticsearch.SinkResponseHandlerContext{Context: reqCtx, Action: &actionCopy})
 			}
 		}
 		return
 	}
 
-	var keyBuf []byte
 	b.LockMetrics()
-	for _, action := range batchActions {
-		keyBuf = appendActionKey(keyBuf[:0], *action)
-		if _, ok := errorData[string(keyBuf)]; ok {
+	for i, action := range batchActions {
+		if _, ok := errorData[i]; ok {
 			b.countErrorLocked(action)
 		} else {
 			b.countSuccessLocked(action)
 		}
 	}
 	b.UnlockMetrics()
-	// Invoke OnError / OnSuccess outside metricCounterMutex when sinkResponseHandler != nil.
+	// Invoke OnError / OnSuccess with owned action copies and reqCtx outside metricCounterMutex.
 }
 ```
 

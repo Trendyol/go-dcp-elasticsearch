@@ -385,6 +385,22 @@ func TestConnector_ShutdownHookArmsTimerAndBatchMapperIsolationAndStartRePanicsF
 	if !finPanicked {
 		t.Fatal("expected connector.Start() to re-panic latched fatal bulk error on normal exit")
 	}
+
+	// BeforeStreamStart must NOT clear stopping/forceCommit once shutdown has begun.
+	var shutting atomic.Bool
+	shutting.Store(true)
+	bShut, err := bulk.NewBulk(&config.Config{}, nil, map[string]*client.Client{"": stOK}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bShut.Close()
+	bShut.SetStopping(true)
+	bShut.SetForceCommit(true)
+	ehShut := &DcpEventHandler{bulk: bShut, isShuttingDown: shutting.Load}
+	ehShut.BeforeStreamStart()
+	if !bShut.IsStopping() {
+		t.Fatal("BeforeStreamStart cleared stopping flag while connector shutdown was active")
+	}
 }
 
 func TestMapper_ScopeNameDeletionValueAndCheckpointValidation(t *testing.T) {

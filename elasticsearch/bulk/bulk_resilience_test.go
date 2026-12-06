@@ -547,6 +547,149 @@ func TestBulk_AddActionsByteChunkingAndEmptyPendingAcksAndFullDetach(t *testing.
 	if len(recUpd.errored) != 1 || recUpd.errored[0] != "bad" || len(recUpd.success) != 1 || recUpd.success[0] != "good" {
 		t.Fatalf("expected bad isolated and good succeeded, got err=%v ok=%v", recUpd.errored, recUpd.success)
 	}
+
+	// Mid-flight shutdown cancellation inside sync OnError does not escape as unrecovered panic.
+	onErrEntered := make(chan struct{})
+	cancelHandler := &callbackHandler{
+		onError: func(ctx *elasticsearch.SinkResponseHandlerContext) {
+			close(onErrEntered)
+			<-ctx.Context.Done()
+			panic(ctx.Context.Err())
+		},
+	}
+	st400 := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return jsonResp(http.StatusBadRequest, `{"error":"bad"}`), nil
+	}}
+	bMid, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, st400)},
+		cancelHandler,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var midPanic any
+	var midAcked atomic.Int32
+	midDone := make(chan struct{})
+	go func() {
+		defer close(midDone)
+		defer func() { midPanic = recover() }()
+		bMid.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+			return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("m1"), []byte(`{}`), nil)}
+		}, func() { midAcked.Add(1) }, nil)
+	}()
+	<-onErrEntered
+	bMid.SetStopping(true)
+	bMid.Cancel()
+	<-midDone
+	bMid.Close()
+	if midPanic != nil || midAcked.Load() != 0 {
+		t.Fatalf("mid-flight sync cancel leaked panic=%v or ack=%d", midPanic, midAcked.Load())
+	}
+
+	// syncFatal (concurrentRequest == 1) is visible via DrainErr, Drain, and non-stopping ProcessBatch.
+	bSF, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, st400)},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSF.SetStopping(true)
+	bSF.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("sf1"), []byte(`{}`), nil)}
+	}, nil, nil)
+	if bSF.DrainErr() == nil {
+		t.Fatal("expected DrainErr() to report latched syncFatal")
+	}
+	bSF.SetStopping(false)
+	assertBulkPanics(t, func() {
+		bSF.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+			return time.Now(), "_default", nil
+		}, nil, nil)
+	})
+	bSF.Close()
+
+	// flushMessagesForClose(true) drops buffered batch & pendingAcks without invoking OnBeforeBulk or acks.
+	var beforeCalled, ackCalled atomic.Int32
+	bDrop, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         100,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, stOK)},
+		&bulkRetainingHandler{onBefore: func(_ []*elasticsearch.BatchItem) { beforeCalled.Add(1) }},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bDrop.AddActions(&models.ListenerContext{Ack: func() { ackCalled.Add(1) }}, time.Now(), []document.ESActionDocument{
+		document.NewIndexAction([]byte("drop1"), []byte(`{}`), nil),
+	}, "_default", true)
+	bDrop.recordSyncFatal("prior-fatal")
+	bDrop.Close()
+	if beforeCalled.Load() != 0 || ackCalled.Load() != 0 {
+		t.Fatalf("expected Close() after fatal error to drop buffered batch/acks, got before=%d ack=%d", beforeCalled.Load(), ackCalled.Load())
+	}
+
+	// executeSlotSafe classifies shutdown context.Canceled panic as canceled=true (not fatalErr).
+	bSlot, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      2,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, st400)},
+		&callbackHandler{onError: func(_ *elasticsearch.SinkResponseHandlerContext) { panic(context.Canceled) }},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bSlot.Close()
+	bSlot.closing.Store(true)
+	slot := newBatchSlot(1)
+	bSlot.appendSingleActionToSlot(slot, document.NewIndexActionWithIndexName("idx", []byte("c"), []byte(`{}`), nil), []byte("{}\n{}\n"))
+	pVal, wasCanceled := bSlot.executeSlotSafe(slot)
+	if pVal != nil || !wasCanceled {
+		t.Fatalf("expected canceled=true, panicVal=nil on shutdown context.Canceled panic; got pVal=%v canceled=%t", pVal, wasCanceled)
+	}
+}
+
+type callbackHandler struct {
+	recordingHandler
+	onError func(*elasticsearch.SinkResponseHandlerContext)
+}
+
+func (h *callbackHandler) OnError(ctx *elasticsearch.SinkResponseHandlerContext) {
+	if h.onError != nil {
+		h.onError(ctx)
+	}
 }
 
 type bulkRetainingHandler struct {

@@ -243,7 +243,10 @@ func (b *Bulk) isStopping() bool {
 }
 
 func (b *Bulk) isShutdownCancellation(err error) bool {
-	return errors.Is(err, context.Canceled) || b.requestContext().Err() != nil
+	if b.requestContext().Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) && (b.isClosed() || b.isStopping())
 }
 
 func (b *Bulk) recordSyncFatal(val any) {
@@ -257,11 +260,23 @@ func (b *Bulk) recordSyncFatal(val any) {
 	b.syncFatalMu.Unlock()
 }
 
-func (b *Bulk) hasFatalErr() bool {
+func (b *Bulk) peekSyncFatal() any {
 	b.syncFatalMu.Lock()
-	hasSync := b.syncFatal != nil
+	sf := b.syncFatal
 	b.syncFatalMu.Unlock()
-	if hasSync {
+	return sf
+}
+
+func (b *Bulk) takeSyncFatal() any {
+	b.syncFatalMu.Lock()
+	sf := b.syncFatal
+	b.syncFatal = nil
+	b.syncFatalMu.Unlock()
+	return sf
+}
+
+func (b *Bulk) hasFatalErr() bool {
+	if b.peekSyncFatal() != nil {
 		return true
 	}
 	return b.pipeline != nil && b.pipeline.hasFatal()
@@ -273,10 +288,7 @@ func (b *Bulk) TakeFatalErr() any {
 	if b == nil {
 		return nil
 	}
-	b.syncFatalMu.Lock()
-	sf := b.syncFatal
-	b.syncFatal = nil
-	b.syncFatalMu.Unlock()
+	sf := b.takeSyncFatal()
 	var pf any
 	if b.pipeline != nil {
 		pf = b.pipeline.takeFatal()
@@ -427,22 +439,28 @@ func (b *Bulk) SetForceCommit(force bool) {
 }
 
 // Drain waits until all in-flight concurrent bulk requests finish and their
-// FIFO acknowledgments execute, panicking if an async batch encountered a fatal error.
+// FIFO acknowledgments execute, panicking if a batch encountered a latched fatal error.
 func (b *Bulk) Drain() {
 	if b.pipeline != nil {
 		b.pipeline.drain(true)
 	}
+	if sf := b.takeSyncFatal(); sf != nil {
+		panic(sf)
+	}
 }
 
 // DrainErr waits until all in-flight concurrent bulk requests finish without
-// panicking, logging and returning any fatal async error captured by the pipeline.
+// panicking, logging and returning any latched fatal error (leaving it latched).
 func (b *Bulk) DrainErr() any {
-	if b.pipeline == nil {
-		return nil
+	if b.pipeline != nil {
+		if fatal := b.pipeline.drain(false); fatal != nil {
+			logger.Log.Error("async bulk pipeline finished with fatal error", "error", fatal)
+			return fatal
+		}
 	}
-	if fatal := b.pipeline.drain(false); fatal != nil {
-		logger.Log.Error("async bulk pipeline finished with fatal error", "error", fatal)
-		return fatal
+	if sf := b.peekSyncFatal(); sf != nil {
+		logger.Log.Error("bulk processor has latched fatal error", "error", sf)
+		return sf
 	}
 	return nil
 }
@@ -766,6 +784,11 @@ func (b *Bulk) appendActionsToSlot(
 func (b *Bulk) executeSlotSafe(slot *batchSlot) (panicVal any, canceled bool) {
 	defer func() {
 		if r := recover(); r != nil {
+			if err, ok := r.(error); ok && errors.Is(err, context.Canceled) &&
+				(b.isClosed() || b.requestContext().Err() != nil) {
+				canceled = true
+				return
+			}
 			panicVal = r
 		}
 	}()
@@ -815,8 +838,13 @@ func (b *Bulk) ProcessBatch(
 		b.processBatchPipelined(count, mapAt, ackFn, commitFn)
 		return
 	}
-	if b.isStopping() && b.hasFatalErr() {
-		return
+	if b.peekSyncFatal() != nil {
+		if b.isStopping() || b.isClosed() {
+			return
+		}
+		if sf := b.takeSyncFatal(); sf != nil {
+			panic(sf)
+		}
 	}
 	for i := range count {
 		if b.isClosed() {
@@ -1276,13 +1304,19 @@ func (b *Bulk) flushMessagesForClose(skipCommit bool) {
 		if b.isDcpRebalancing {
 			return false, false
 		}
+		if skipCommit {
+			// A prior fatal error or shutdown cancellation already occurred: drop
+			// buffered items and pendingAcks without invoking OnBeforeBulk or acks.
+			b.resetBatchLocked()
+			return false, true
+		}
 		if len(b.batch) > 0 {
 			if !b.flushLocked() {
 				return false, true
 			}
 			return true, false
 		}
-		if !skipCommit && b.drainPendingAcksLocked() {
+		if b.drainPendingAcksLocked() {
 			return true, false
 		}
 		return false, false
@@ -1298,19 +1332,23 @@ func (b *Bulk) flushLocked() (ok bool) {
 		return true
 	}
 	defer b.resetBatchLocked()
-
-	suppressPanic := b.isStopping() || b.isClosed()
-	if suppressPanic {
-		defer func() {
-			if r := recover(); r != nil {
-				if err, isErr := r.(error); !isErr || !errors.Is(err, context.Canceled) {
-					logger.Log.Error("bulk flush failed during shutdown", "error", r)
-					b.recordSyncFatal(r)
-				}
-				ok = false
-			}
-		}()
-	}
+	// Always register recover and re-check stopping/closed dynamically so a
+	// shutdown signal or drain timeout arriving mid-flight (e.g. while OnError
+	// runs) cannot escape as an unrecovered panic(context.Canceled).
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if !b.isStopping() && !b.isClosed() {
+			panic(r)
+		}
+		if err, isErr := r.(error); !isErr || !errors.Is(err, context.Canceled) {
+			logger.Log.Error("bulk flush failed during shutdown", "error", r)
+			b.recordSyncFatal(r)
+		}
+		ok = false
+	}()
 
 	if b.sinkResponseHandler != nil {
 		b.sinkResponseHandler.OnBeforeBulk(&dcpElasticsearch.SinkResponseHandlerBulkContext{
@@ -1323,7 +1361,7 @@ func (b *Bulk) flushLocked() (ok bool) {
 	}
 	if err != nil && b.sinkResponseHandler == nil {
 		logger.Log.Error("error while bulk request", "error", err)
-		if suppressPanic {
+		if b.isStopping() || b.isClosed() {
 			b.recordSyncFatal(err)
 			return false
 		}

@@ -5,7 +5,8 @@ import (
 )
 
 type DcpEventHandler struct {
-	bulk *bulk.Bulk
+	bulk           *bulk.Bulk
+	isShuttingDown func() bool
 }
 
 func (h *DcpEventHandler) drainAndCommitSafe() {
@@ -67,8 +68,10 @@ func (h *DcpEventHandler) BeforeStreamStart() {
 	if h == nil || h.bulk == nil {
 		return
 	}
-	h.bulk.SetStopping(false)
-	h.bulk.SetForceCommit(false)
+	if h.isShuttingDown == nil || !h.isShuttingDown() {
+		h.bulk.SetStopping(false)
+		h.bulk.SetForceCommit(false)
+	}
 	h.bulk.PrepareEndRebalancing()
 }
 

@@ -505,10 +505,16 @@ func makeDialTimeoutFunc(
 		dialCtx, cancel := context.WithTimeout(stopCtx, effective)
 		defer cancel()
 		dialer := &net.Dialer{}
-		if pool != nil && !pool.isSeedHostPort(addr) {
-			dialer.Control = pool.discoveredDialControl
+		dialAddr := addr
+		if pool != nil {
+			if seedAddr, isSeed := pool.resolveSeedHostPort(addr); isSeed {
+				// Restore original case-sensitive IPv6 zone ID (fasthttp lowercases u.host).
+				dialAddr = seedAddr
+			} else {
+				dialer.Control = pool.discoveredDialControl
+			}
 		}
-		conn, err := dialer.DialContext(dialCtx, "tcp", addr)
+		conn, err := dialer.DialContext(dialCtx, "tcp", dialAddr)
 		if err != nil {
 			return nil, err
 		}
@@ -1016,7 +1022,9 @@ func (c *Client) doFastHTTPOnce(
 
 	respBody := fres.Body()
 	if hasSingleGzipEncoding(headers) && len(respBody) > 0 {
-		uncompressed, gunzipErr := fres.BodyUncompressedWithLimit(limit)
+		// Use BodyGunzipWithLimit (not BodyUncompressedWithLimit) so both "gzip" and
+		// RFC 9110 alias "x-gzip" / comma-padded values decompress while enforcing limit.
+		uncompressed, gunzipErr := fres.BodyGunzipWithLimit(limit)
 		if gunzipErr != nil {
 			return nil, fmt.Errorf("elasticsearch client: decompress gzip response: %w", gunzipErr)
 		}
@@ -1196,18 +1204,47 @@ type sanitizedError struct {
 func (e *sanitizedError) Error() string { return e.msg }
 func (e *sanitizedError) Unwrap() error { return e.cause }
 
+func replaceURLErrorStrings(clean string, err error) string {
+	if err == nil {
+		return clean
+	}
+	if u, ok := asDirectURLError(err); ok && u.URL != "" {
+		if cleanURL := dcpConfig.SanitizeURLCredentials(u.URL); cleanURL != u.URL {
+			clean = strings.ReplaceAll(clean, u.URL, cleanURL)
+			quotedOrig := strconv.Quote(u.URL)
+			quotedClean := strconv.Quote(cleanURL)
+			clean = strings.ReplaceAll(clean, quotedOrig, quotedClean)
+		}
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return replaceURLErrorStrings(clean, inner)
+	}
+	if multi, ok := any(err).(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			clean = replaceURLErrorStrings(clean, child)
+		}
+	}
+	return clean
+}
+
+func asDirectURLError(err error) (*url.Error, bool) {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return nil, false
+	}
+	if err.Error() == ue.Error() {
+		return ue, true
+	}
+	return nil, false
+}
+
 func sanitizeError(err error) error {
 	if err == nil {
 		return nil
 	}
 	orig := err.Error()
 	clean := config.SanitizeURLCredentialsInText(orig)
-	var innerURL *url.Error
-	if errors.As(err, &innerURL) && innerURL.URL != "" {
-		if cleanURL := dcpConfig.SanitizeURLCredentials(innerURL.URL); cleanURL != innerURL.URL {
-			clean = strings.ReplaceAll(clean, innerURL.URL, cleanURL)
-		}
-	}
+	clean = replaceURLErrorStrings(clean, err)
 	if clean != orig {
 		return &sanitizedError{msg: clean, cause: err}
 	}
