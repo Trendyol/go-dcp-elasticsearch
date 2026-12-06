@@ -2,33 +2,31 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"time"
+
 	dcpelasticsearch "github.com/Trendyol/go-dcp-elasticsearch"
 	"github.com/Trendyol/go-dcp-elasticsearch/couchbase"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
+	"github.com/Trendyol/go-dcp/logger"
 	"github.com/couchbase/gocb/v2"
-	"log"
-	"time"
 )
 
 func mapper(event couchbase.Event) []document.ESActionDocument {
-	log.Println("Captured: ", string(event.Key))
 	if event.IsMutated {
-		e := document.NewIndexAction(event.Key, event.Value, nil)
-		return []document.ESActionDocument{e}
+		return []document.ESActionDocument{document.NewIndexAction(event.Key, event.Value, nil)}
 	}
-	e := document.NewDeleteAction(event.Key, nil)
-	return []document.ESActionDocument{e}
+	return []document.ESActionDocument{document.NewDeleteAction(event.Key, nil)}
 }
 
 func main() {
-	time.Sleep(15 * time.Second) //wait for couchbase container initialize
-
 	go seedCouchbaseBucket()
 
 	connector, err := dcpelasticsearch.NewConnectorBuilder("config.yml").
 		SetMapper(mapper).
 		Build()
 	if err != nil {
+		logger.Log.Error("failed to build connector", "error", err)
 		panic(err)
 	}
 
@@ -36,38 +34,67 @@ func main() {
 	connector.Start()
 }
 
-func seedCouchbaseBucket() {
-	cluster, err := gocb.Connect("couchbase://couchbase", gocb.ClusterOptions{
-		Username: "user",
-		Password: "password",
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	bucket := cluster.Bucket("dcp-test")
-	err = bucket.WaitUntilReady(5*time.Second, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	collection := bucket.DefaultCollection()
-
-	counter := 0
+func connectBucketWithRetry() (*gocb.Cluster, *gocb.Collection) {
 	for {
-		counter++
-		documentID := fmt.Sprintf("doc-%d", counter)
-		document := map[string]interface{}{
-			"counter": counter,
-			"message": "Hello Couchbase",
-			"time":    time.Now().Format(time.RFC3339),
+		cluster, err := gocb.Connect("couchbase://couchbase", gocb.ClusterOptions{
+			Username: "user",
+			Password: "password",
+		})
+		if err == nil {
+			bucket := cluster.Bucket("dcp-test")
+			if err = bucket.WaitUntilReady(10*time.Second, nil); err == nil {
+				return cluster, bucket.DefaultCollection()
+			}
+			_ = cluster.Close(nil)
 		}
-		_, err := collection.Upsert(documentID, document, nil)
-		if err != nil {
-			log.Println("Error inserting document:", err)
-		} else {
-			log.Println("Inserted document:", documentID)
+		logger.Log.Warn("waiting for couchbase bucket before seeding", "error", err)
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func seedCouchbaseBucket() {
+	cluster, collection := connectBucketWithRetry()
+	defer func() { _ = cluster.Close(nil) }()
+
+	var (
+		counter    int
+		tick       int
+		expiringID []string
+	)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		tick++
+		// Wave-shaped batch size (4..32 docs/tick) so rate, batch size, and latency panels show live dynamics.
+		batch := 18 + int(14*math.Sin(float64(tick)/8.0))
+		for range batch {
+			counter++
+			id := fmt.Sprintf("doc-%d", counter)
+			payload := map[string]any{
+				"counter": counter,
+				"message": "Hello Couchbase",
+				"time":    time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			var opts *gocb.UpsertOptions
+			if counter%25 == 0 {
+				opts = &gocb.UpsertOptions{Expiry: 3 * time.Second}
+				expiringID = append(expiringID, id)
+			}
+			if _, err := collection.Upsert(id, payload, opts); err != nil {
+				logger.Log.Warn("error inserting document", "id", id, "error", err)
+			}
 		}
-		time.Sleep(1 * time.Second)
+
+		// Periodically delete an earlier document and touch expired keys so deletions & expirations appear.
+		if counter > 10 && tick%2 == 0 {
+			delID := fmt.Sprintf("doc-%d", counter-8)
+			_, _ = collection.Remove(delID, nil)
+		}
+		if len(expiringID) > 6 {
+			oldID := expiringID[0]
+			expiringID = expiringID[1:]
+			_, _ = collection.Get(oldID, nil)
+		}
 	}
 }

@@ -1,6 +1,6 @@
 volumes:
-  prometheus_data: { }
-  grafana_data: { }
+  prometheus_data: {}
+  grafana_data: {}
 
 services:
   go-dcp-elastic:
@@ -9,67 +9,64 @@ services:
       dockerfile: example/grafana/Dockerfile
     ports:
       - "8080:8080"
-    expose:
-      - 8080
     depends_on:
-      - couchbase
-      - elasticsearch
+      couchbase:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    restart: on-failure
 
   elasticsearch:
-    image: elasticsearch:7.17.22
-    container_name: elasticsearch
+    image: "docker.elastic.co/elasticsearch/elasticsearch:${ES_VERSION:-9.2.1}"
     environment:
       - node.name=es01
       - discovery.type=single-node
-      - bootstrap.memory_lock=true
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
       - xpack.security.enabled=false
-      - xpack.monitoring.collection.enabled=true
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
+      - cluster.routing.allocation.disk.threshold_enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
     ports:
       - "9200:9200"
-      - "9300:9300"
-    expose:
-      - 9200
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
 
   couchbase:
-    build: ./couchbase
+    build:
+      context: ./couchbase
+      args:
+        COUCHBASE_IMAGE: "${COUCHBASE_IMAGE:-couchbase/server:7.6.5}"
     ports:
-      - "8091-8094:8091-8094"
+      - "8091:8091"
       - "11210:11210"
-    expose:
-      - 8091
-    environment:
-      - COUCHBASE_ADMINISTRATOR_USERNAME=user
-      - COUCHBASE_ADMINISTRATOR_PASSWORD=password
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/cb-ready && curl -sf -u user:password http://127.0.0.1:8091/pools/default/buckets/checkpoint >/dev/null"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
 
   prometheus:
     image: prom/prometheus:v2.53.1
-    container_name: prometheus
     volumes:
-      - ./prometheus:/etc/prometheus
+      - ./prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
     ports:
       - "9090:9090"
-    expose:
-      - 9090
+    depends_on:
+      - go-dcp-elastic
 
   grafana:
     image: grafana/grafana:10.0.0
-    container_name: grafana
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
     environment:
       - GF_AUTH_DISABLE_LOGIN_FORM=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
       - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/dashboard.json
     ports:
       - "3000:3000"
-    expose:
-      - 3000
     depends_on:
       - prometheus
