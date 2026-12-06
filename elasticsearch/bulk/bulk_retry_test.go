@@ -512,7 +512,7 @@ func Test_flushMessages_BulkSizeMetrics(t *testing.T) {
 			b.dcpCheckpointCommit = func() {}
 
 			for _, count := range []int{2, 1} {
-				for i := 0; i < count; i++ {
+				for i := range count {
 					item := indexItem(string(rune('1' + i)))
 					b.batch = append(b.batch, item)
 					b.batchSize++

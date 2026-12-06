@@ -1,7 +1,5 @@
-ARG COUCHBASE_IMAGE=couchbase/server:7.6.5
-FROM ${COUCHBASE_IMAGE}
+FROM couchbase/server:7.6.5@sha256:34f2960a1bf33ce28b1620c4e3f4dea9f80c27595b8a21f1e06e03a0dd46e036
 
-COPY configure.sh /opt/couchbase/configure.sh
-RUN chmod +x /opt/couchbase/configure.sh
+COPY --chmod=0755 configure.sh /opt/couchbase/configure.sh
 
 CMD ["/opt/couchbase/configure.sh"]

@@ -355,7 +355,7 @@ func assertJSONEqual(t *testing.T, expected, actual string) {
 		t.Fatalf("Number of lines differ. Expected %d lines, got %d lines", len(expectedParts), len(actualParts))
 	}
 
-	for i := 0; i < len(expectedParts); i++ {
+	for i := range expectedParts {
 		expectedLine := strings.TrimSpace(expectedParts[i])
 		actualLine := strings.TrimSpace(actualParts[i])
 

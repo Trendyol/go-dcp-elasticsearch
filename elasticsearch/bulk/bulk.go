@@ -110,7 +110,7 @@ func NewBulk(
 		return nil, errors.New("bulk: config cannot be nil")
 	}
 	if esClients == nil || esClients[""] == nil {
-		return nil, fmt.Errorf("bulk: elasticsearch clients map must include default cluster (empty key)")
+		return nil, errors.New("bulk: elasticsearch clients map must include default cluster (empty key)")
 	}
 
 	byteLimit, err := config.ParseBatchByteSizeLimit(cfg.Elasticsearch.BatchByteSizeLimit)

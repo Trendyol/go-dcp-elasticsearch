@@ -58,6 +58,7 @@ func TestBuildTLSConfig(t *testing.T) {
 			name: "skip verify only",
 			cfg:  &config.TLS{SkipVerify: true},
 			check: func(t *testing.T, c *tls.Config) {
+				t.Helper()
 				if !c.InsecureSkipVerify {
 					t.Error("expected InsecureSkipVerify=true")
 				}
@@ -67,6 +68,7 @@ func TestBuildTLSConfig(t *testing.T) {
 			name: "ca cert only",
 			cfg:  &config.TLS{CaCert: certPEM},
 			check: func(t *testing.T, c *tls.Config) {
+				t.Helper()
 				if c.RootCAs == nil {
 					t.Error("expected non-nil RootCAs")
 				}
@@ -76,6 +78,7 @@ func TestBuildTLSConfig(t *testing.T) {
 			name: "client cert and key",
 			cfg:  &config.TLS{Cert: certPEM, Key: keyPEM},
 			check: func(t *testing.T, c *tls.Config) {
+				t.Helper()
 				if len(c.Certificates) != 1 {
 					t.Errorf("expected 1 certificate, got %d", len(c.Certificates))
 				}
@@ -90,8 +93,9 @@ func TestBuildTLSConfig(t *testing.T) {
 				Key:        keyPEM,
 			},
 			check: func(t *testing.T, c *tls.Config) {
+				t.Helper()
 				if c.InsecureSkipVerify {
-					t.Error("expected InsecureSkipVerify=true")
+					t.Error("expected InsecureSkipVerify=false")
 				}
 				if c.RootCAs == nil {
 					t.Error("expected non-nil RootCAs")

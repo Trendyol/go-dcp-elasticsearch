@@ -2,8 +2,6 @@ services:
   couchbase:
     build:
       context: "test/couchbase"
-      args:
-        COUCHBASE_IMAGE: "${COUCHBASE_IMAGE:-couchbase/server:7.6.5}"
     environment:
       - CB_USERNAME=${CB_USERNAME:-user}
       - CB_PASSWORD=${CB_PASSWORD:-123456}
