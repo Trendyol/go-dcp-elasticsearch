@@ -73,10 +73,14 @@ elasticsearch:
 
 ### Environment Variable Substitution
 
-When loading from a YAML file path (`string`), `newConnectorConfigFromPath` replaces `${VAR_NAME}` placeholders with
-`os.LookupEnv("VAR_NAME")` whenever the variable is set in the process environment.
+When loading from a YAML file path (`string`), `newConnectorConfigFromPath` parses the YAML AST (`yaml.Node`) and
+replaces `${VAR_NAME}` placeholders in scalar nodes using `os.LookupEnv("VAR_NAME")` (comments are untouched; single-pass
+substitution prevents second-order expansion). Explicit YAML tags (e.g. `!!int ${ES_SIZE}`) are preserved; unquoted
+non-empty, non-merge (`"<<"`), non-null single-line scalars without `#` decode with typed YAML inference, while quoted
+values, empty strings, merge keys, null literals (`~`/`null`/`Null`/`NULL`), and multiline/`#` strings stay literal `!!str`.
 
-> **Manual checkpointing:** `connector.go` always clones `cfg.Dcp` and forces `Checkpoint.Type = "manual"` before
+> **Manual checkpointing:** `connector.go` validates `checkpoint.type` (`""`, `"manual"`, or `"auto"` — any other value
+> returns an error; `"auto"` logs a warning), clones `cfg.Dcp`, and always sets `Checkpoint.Type = "manual"` before
 > constructing the `go-dcp` client, ensuring checkpoints advance only after Elasticsearch writes complete.
 
 ## Providing Config to `ConnectorBuilder`
@@ -151,6 +155,11 @@ type Elasticsearch struct {
 	CollectionIndexMapping      map[string]string        `yaml:"collectionIndexMapping"`
 	MaxConnsPerHost             *int                     `yaml:"maxConnsPerHost"`
 	MaxIdleConnDuration         *time.Duration           `yaml:"maxIdleConnDuration"`
+	ReadTimeout                 *time.Duration           `yaml:"readTimeout"`
+	WriteTimeout                *time.Duration           `yaml:"writeTimeout"`
+	DialTimeout                 *time.Duration           `yaml:"dialTimeout"`
+	MaxConnWaitTimeout          *time.Duration           `yaml:"maxConnWaitTimeout"`
+	MaxResponseBodySize         *int                     `yaml:"maxResponseBodySize"`
 	DiscoverNodesInterval       *time.Duration           `yaml:"discoverNodesInterval"`
 	Retry                       *Retry                   `yaml:"retry"`
 	TLS                         *TLS                     `yaml:"tls"`
@@ -184,27 +193,30 @@ type RejectionLog struct {
 }
 
 type TLS struct {
-	CaCert     []byte `yaml:"-"`
-	Cert       []byte `yaml:"-"`
-	Key        []byte `yaml:"-"`
-	SkipVerify bool   `yaml:"skipVerify"`
+	CaCert     []byte `yaml:"-" json:"-"`
+	Cert       []byte `yaml:"-" json:"-"`
+	Key        []byte `yaml:"-" json:"-"`
+	SkipVerify bool   `yaml:"skipVerify" json:"skipVerify"`
 }
 ```
 
 > Note on `TLS`: `CaCert`, `Cert`, and `Key` are tagged `yaml:"-"` and are ignored by YAML unmarshaling; supply them in
 > Go via `config.Config` / `*config.Config`. Only `tls.skipVerify` is loaded from YAML.
 
-## Defaults & Normalization
+## Defaults, Normalization & Validation
 
-During `Build()`, the connector runs:
+During `Build()`, the connector verifies a mapper is configured and then runs:
 
-1. **`cfg.ApplyDefaults()`** — calls `ApplyElasticsearchDefaults` on `cfg.Elasticsearch`:
+1. **`cfg.NormalizeElasticsearchClusterKeys()`** — trims whitespace via `NormalizeClusterKey`, rejects empty names,
+   non-UTF-8 names, the reserved name `"default"` (case-insensitive) inside `elasticsearch.clusters`, and duplicate keys
+   after normalization.
+2. **`cfg.ApplyDefaults()`** — calls `ApplyElasticsearchDefaults` on `cfg.Elasticsearch`:
    * `BatchTickerDuration`: `1s`
    * `BatchSizeLimit`: `1000` (per bulk request, matching CBES `actions`)
    * `BatchByteSizeLimit`: `10mb` (resolved to integer bytes via `go-dcp/helpers`)
    * `BatchCommitTickerDuration`: `5s` (set `0s` explicitly for synchronous per-batch commits)
    * `ConcurrentRequest`: `4` (max concurrent pipelined in-flight bulk requests)
-   * `DiscoverNodesInterval`: `5m`
+   * `DiscoverNodesInterval`: `5m` (`0s` disables periodic polling)
    * `MaxRetries`: `math.MaxInt`
    * When `Retry != nil && Retry.Enabled`, `ApplyRetryDefaults` sets:
      * `MaxRetries`: `3`
@@ -212,24 +224,36 @@ During `Build()`, the connector runs:
      * `InitialInterval`: `200ms`
      * `MaxInterval`: `5s`
    * For each entry in `cfg.Elasticsearch.Clusters`: if `block.Retry == nil` and the default cluster has `Retry != nil`,
-     the named cluster inherits a **value copy** of the default cluster's resolved `Retry` struct before
-     `ApplyElasticsearchDefaults` runs on it.
+     the named cluster inherits a **deep copy** of the default cluster's resolved `Retry` struct before
+     `ApplyElasticsearchDefaults` runs on it. (Batching limits and `typeName` are read only from the root
+     `elasticsearch` block.)
    * Transport defaults applied in `elasticsearch/client/client.go`:
      * `MaxConnsPerHost`: `fasthttp.DefaultMaxConnsPerHost` (`512`)
      * `MaxIdleConnDuration`: `fasthttp.DefaultMaxIdleConnDuration` (`10s`)
+     * `ReadTimeout`: `30s`
+     * `WriteTimeout`: `30s`
+     * `DialTimeout`: `5s`
+     * `MaxConnWaitTimeout`: `5s`
+     * `MaxResponseBodySize`: `64 MiB`
      * `MaxIdemponentCallAttempts`: `1` (when zero)
-2. **`cfg.NormalizeElasticsearchClusterKeys()`** — trims whitespace via `NormalizeClusterKey`, rejects empty names or
-   the reserved name `"default"` (case-insensitive) inside `elasticsearch.clusters`, and rejects duplicate keys after
-   normalization.
+3. **`cfg.Validate()`** — checks bounds and consistency across the default and named cluster blocks: `batchSizeLimit`
+   `0..1_000_000`, `batchByteSizeLimit` positive whole-byte count `<= 1 GiB`, `concurrentRequest` `0..1024`,
+   non-negative ticker/`maxRetries`/`discoverNodesInterval` (`< math.MaxInt64`), positive transport timeouts and
+   `maxResponseBodySize` (`< math.MaxInt`), `retryOnStatus` in `400..599` with `initialInterval <= maxInterval < math.MaxInt64`,
+   paired mTLS `Cert`/`Key`, no nested `clusters`, valid non-empty UTF-8 `collectionIndexMapping` entries, valid
+   `rejectionLog.index`, and valid seed URLs (no control characters, valid port `1..65535`, no `@` in path, no query
+   strings or fragments, `https://` required when TLS is configured, and no mixed `http://` + `https://` pools).
 
 For the full field-by-field table, see [README.md](../README.md#elasticsearch-specific-configuration).
 
-## Startup Log Redaction
+## Credential Redaction
 
-Before creating Elasticsearch clients, the connector logs each cluster block (`"default"` and named clusters) with:
+`Config`, `Elasticsearch`, and `TLS` implement `String()`, `slog.LogValuer` (`LogValue()`), and custom `MarshalJSON()`
+so serializing or logging config automatically redacts:
 
-* `Password` replaced by `"*****"`.
-* Credentials embedded in `Urls` redacted via `dcpConfig.SanitizeURLCredentials`.
+* Non-empty `Password` fields (and `Dcp.Password`, `Dcp.API.AuthToken`, sensitive metadata/membership map keys) to `"*****"`.
+* Credentials embedded in `Urls` / `Dcp.Hosts` via `dcpConfig.SanitizeURLCredentials`.
+* Raw `TLS.{CaCert,Cert,Key}` bytes (`json:"-"`).
 
 ## Summary
 

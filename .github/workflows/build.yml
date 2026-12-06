@@ -53,9 +53,11 @@ jobs:
       - name: Check formatting
         run: |
           diff_output="$(golangci-lint fmt --config=.golangci.yml --diff)"
-          if [ -n "$diff_output" ]; then
-            echo "$diff_output"
-            echo "::error::Code formatting check failed. Run 'golangci-lint fmt' to fix."
+          integ_diff="$(cd test/integration && golangci-lint fmt --config=../../.golangci.yml --diff .)"
+          if [ -n "$diff_output" ] || [ -n "$integ_diff" ]; then
+            [ -n "$diff_output" ] && echo "$diff_output"
+            [ -n "$integ_diff" ] && echo "$integ_diff"
+            echo "::error::Code formatting check failed. Run 'make fmt' to fix."
             exit 1
           fi
 
@@ -81,18 +83,19 @@ jobs:
 
       - name: Build root module
         run: |
+          go mod download
           go mod verify
           go build -v ./...
 
       - name: Compile integration tests
-        run: (cd test/integration && go mod verify && go test -c -o /dev/null .)
+        run: (cd test/integration && go mod download && go mod verify && go test -c -o /dev/null .)
 
       - name: Build examples
         run: |
           for dir in example/*; do
             [ -f "$dir/go.mod" ] || continue
             echo "::group::Building $dir"
-            (cd "$dir" && go mod verify && go build -o /dev/null ./...)
+            (cd "$dir" && go mod download && go mod verify && go build -o /dev/null ./...)
             echo "::endgroup::"
           done
 
@@ -115,7 +118,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Verify dependencies
-        run: go mod verify
+        run: |
+          go mod download
+          go mod verify
 
       - name: Run unit tests
         run: go test -race -timeout=5m -covermode=atomic -coverprofile=coverage.out -v ./...
@@ -201,6 +206,7 @@ jobs:
 
   security-gates:
     name: Security Gates
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' }}
     needs: [lint, build, unit-tests]
     uses: Trendyol/security-actions/.github/workflows/security-gates.yml@ce2b040299c66a974bd6b70ca7b77bcf60cc5fb7 # master
     permissions:

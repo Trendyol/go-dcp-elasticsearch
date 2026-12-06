@@ -97,8 +97,9 @@ jobs:
 
       - name: Run integration tests
         run: |
+          go mod download
           go mod verify
-          (cd test/integration && go mod verify && go test -v -race -count=1 -timeout=10m .)
+          (cd test/integration && go mod download && go mod verify && go test -v -race -count=1 -timeout=10m .)
 
       - name: Collect container logs on failure
         if: failure()

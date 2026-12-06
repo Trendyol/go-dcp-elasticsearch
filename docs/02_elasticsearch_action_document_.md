@@ -31,8 +31,8 @@ type ESActionDocument struct {
 
 Field breakdown:
 
-* **`ID`**: Document `_id` in Elasticsearch (usually the Couchbase document `Key`). Predefined JSON special bytes are
-  escaped when encoding the bulk metadata line.
+* **`ID`**: Document `_id` in Elasticsearch (usually the Couchbase document `Key`). Escaped as an RFC 8259 JSON string
+  via `helper.AppendEscapedJSONString` when encoding the bulk metadata line.
 * **`Type`**: Operation type (`Index`, `Delete`, `DocUpdate`, or `ScriptUpdate`).
 * **`IndexName`**: Target Elasticsearch index. When left empty (`""`), the [Bulk Processor](06_bulk_processor_.md)
   resolves it from `collectionIndexMapping` for the target cluster (and panics if no mapping exists).
@@ -66,7 +66,7 @@ Field breakdown:
 | `NewIndexActionWithIndexName` | `(indexName string, key, source []byte, routing *string)` | Sets `IndexName` explicitly. |
 | `NewDeleteAction` | `(key []byte, routing *string)` | Resolves index from `collectionIndexMapping`. |
 | `NewDeleteActionWithIndexName` | `(indexName string, key []byte, routing *string)` | Sets `IndexName` explicitly. |
-| `NewDocUpdateAction` | `(key, source []byte, routing *string, partialIndexObjectName string)` | Wraps `source` as `{"<partialIndexObjectName>":<source>}`. |
+| `NewDocUpdateAction` | `(key, source []byte, routing *string, partialIndexObjectName string)` | JSON-escapes `partialIndexObjectName`, strips an optional UTF-8 BOM, maps empty/whitespace source to `null`, validates JSON to prevent sibling-field/`_update` injection, and wraps as `{"<partialIndexObjectName>":<source>}`. |
 | `NewDocUpdateActionWithIndexName` | `(key, source []byte, routing *string, indexName, partialIndexObjectName string)` | Note `indexName` is the 4th parameter. |
 | `NewScriptUpdateAction` | `(id, script []byte, routing *string)` | `script` becomes the value of `"script"`. |
 | `NewScriptUpdateActionWithIndexName` | `(id, script []byte, routing *string, indexName string)` | Note `indexName` is the 4th parameter. |
@@ -102,8 +102,9 @@ func DefaultMapper(event couchbase.Event) []document.ESActionDocument {
 * **Skipped event:**
   * Returning `nil` or `[]document.ESActionDocument{}` sends nothing to Elasticsearch while still acknowledging the event.
 * **Fan-out (multiple actions):**
-  * Returning multiple `ESActionDocument` entries emits all of them. If `len(actions) > batchSizeLimit`, the bulk
-    processor automatically chunks them into sub-batches.
+  * Returning multiple `ESActionDocument` entries emits all of them. When appending an action would exceed
+    `batchSizeLimit` or `batchByteSizeLimit`, the bulk processor flushes and chunks automatically (a single action
+    larger than `batchByteSizeLimit` still passes through in its own batch).
 
 ## Where Action Documents Go Next
 

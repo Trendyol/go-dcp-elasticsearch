@@ -8,7 +8,7 @@ services:
       context: ../../
       dockerfile: example/grafana/Dockerfile
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       couchbase:
         condition: service_healthy
@@ -25,9 +25,9 @@ services:
       - cluster.routing.allocation.disk.threshold_enabled=false
       - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      test: ["CMD-SHELL", "curl -sf --max-time 5 http://127.0.0.1:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
       interval: 2s
       timeout: 5s
       retries: 90
@@ -36,26 +36,26 @@ services:
     build:
       context: ./couchbase
     ports:
-      - "8091:8091"
-      - "11210:11210"
+      - "127.0.0.1:8091:8091"
+      - "127.0.0.1:11210:11210"
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/cb-ready && curl -sf -u user:password http://127.0.0.1:8091/pools/default/buckets/checkpoint >/dev/null"]
+      test: ["CMD-SHELL", "test -f /tmp/cb-ready && curl -sf --max-time 5 -u user:password http://127.0.0.1:8091/pools/default/buckets/checkpoint >/dev/null"]
       interval: 2s
       timeout: 5s
       retries: 90
 
   prometheus:
-    image: prom/prometheus:v2.53.1
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     volumes:
       - ./prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on:
       - go-dcp-elastic
 
   grafana:
-    image: grafana/grafana:10.0.0
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
@@ -65,6 +65,6 @@ services:
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/dashboard.json
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus

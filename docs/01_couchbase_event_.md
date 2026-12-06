@@ -12,9 +12,9 @@ reads those events via `go-dcp` (`v1.4.2`) and translates them into Elasticsearc
 A `couchbase.Event` is a snapshot of a single document change inside your Couchbase bucket:
 
 * **Document identity (`Key`)** — the document ID as `[]byte`.
-* **Document payload (`Value`)** — the document body as `[]byte` for **mutations**, and `nil` for **deletions** and **expirations**.
+* **Document payload (`Value`)** — the document body as `[]byte` for **mutations** and **deletions** (e.g. `item.Value`, when present on delete events), and `nil` for **expirations**.
 * **Change kind flags (`IsMutated`, `IsDeleted`, `IsExpired`)** — exactly one flag is `true`.
-* **Collection (`CollectionName`)** — the Couchbase collection that produced the event.
+* **Scope & Collection (`ScopeName`, `CollectionName`)** — the Couchbase scope and collection that produced the event.
 * **Ordering & version metadata (`Cas`, `VbID`, `SeqNo`, `RevNo`)** — useful for ordering, filtering, or versioning.
 * **Timestamp (`EventTime`)** — when the event occurred in Couchbase.
 * **Helpers (`ElasticsearchClient`, `ListenerTrace`)** — the default Elasticsearch client (`esClients[""]`) and an
@@ -55,12 +55,14 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, string, []d
 	case models.BatchEventDeletion:
 		e = couchbase.NewDeleteEvent(
 			c.esClient,
-			item.Key, nil,
+			item.Key, item.Value,
 			item.CollectionName, item.Cas, item.EventTime, item.VbID, item.Offset.SeqNo, item.RevNo,
 		)
 	default:
+		logger.Log.Warn("skipping unknown DCP batch event kind", "kind", item.Kind)
 		return time.Time{}, "", nil
 	}
+	e.ScopeName = item.ScopeName
 
 	listenerTrace, shouldFinish := c.startListenerTrace()
 	if shouldFinish {
@@ -91,6 +93,7 @@ type Event struct {
 	ElasticsearchClient *client.Client
 	ListenerTrace       tracing.ListenerTrace
 	EventTime           time.Time
+	ScopeName           string
 	CollectionName      string
 	Key                 []byte
 	Value               []byte
@@ -107,7 +110,7 @@ type Event struct {
 Three helper constructors populate the matching flag:
 
 * `couchbase.NewMutateEvent(...)` — sets `IsMutated: true` (receives `item.Value`).
-* `couchbase.NewDeleteEvent(...)` — sets `IsDeleted: true` (`Value` is `nil` in `mapBatchItem`).
+* `couchbase.NewDeleteEvent(...)` — sets `IsDeleted: true` (receives `item.Value` in `mapBatchItem`).
 * `couchbase.NewExpireEvent(...)` — sets `IsExpired: true` (`Value` is `nil` in `mapBatchItem`).
 
 ```go
@@ -153,7 +156,7 @@ sequenceDiagram
 ## Summary
 
 A `couchbase.Event` is the standardized input passed to `Mapper` functions on the `BatchConsumer` path, carrying
-owned document key and mutation payload (`nil` for deletions/expirations), kind flags, collection/version metadata, the
+owned document key and payload (`item.Value` for mutations/deletions; `nil` for expirations), kind flags, scope/collection and version metadata, the
 default `ElasticsearchClient`, and a guaranteed non-nil `ListenerTrace`. For batch-level mapping across `*models.Batch`,
 see `BatchMapper` in [Chapter 5: Mapper](05_mapper_.md).
 

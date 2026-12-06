@@ -16,10 +16,15 @@ type Connector interface {
 ```
 
 * `Start()` refreshes the `tracing.TracerComponent`, starts the background ticker loop when needed (after waiting on
-  `dcp.WaitUntilReady()`), and calls `dcp.Start()` (**blocks** until shutdown or finite-stream completion).
-* `Close()` calls `dcp.Close()` (draining/flushing or discarding per `go-dcp` close semantics), `bulk.Close()`
-  (idempotent via `sync.Once`), and `Close()` on every configured Elasticsearch `client.Client` (stopping background
-  node-discovery goroutines and closing idle connections).
+  `dcp.WaitUntilReady()`), and calls `dcp.Start()` (**blocks** until shutdown or finite-stream completion). On return,
+  its `defer` stops the commit loop, closes `bulk` and all Elasticsearch clients idempotently, stops the shutdown drain
+  timer, and re-panics any latched non-cancellation fatal bulk error (so finite mode cannot exit cleanly after failed writes).
+* `Close()` arms the bounded `15s` `shutdownDrainTimeout` timer (canceling in-flight bulk HTTP calls and closing ES
+  clients if Elasticsearch is unreachable with `maxRetries = math.MaxInt`), calls `dcp.Close()`, calls `bulk.Close()`
+  (idempotent via `sync.Once`), waits for the commit loop goroutine, and closes every configured Elasticsearch
+  `client.Client` (stopping background node-discovery goroutines and active/idle connections). The same `15s` drain
+  timer is also armed automatically when `go-dcp` initiates shutdown internally (e.g. `SIGTERM`/`SIGINT`/`SIGABRT` or
+  healthcheck failure) via a `Close()`-enabled metric collector wrapper.
 * `GetDcpClient()` exposes the underlying `go-dcp` Couchbase client.
 
 ## `ConnectorBuilder` API
@@ -67,11 +72,10 @@ func main() {
 
 ## What `Build()` (`newConnector`) Does
 
-1. Loads config via `newConfig` (file path with `${ENV_VAR}` expansion, value, or pointer).
-2. Calls `cfg.ApplyDefaults()` (propagating default `Retry` copies to named clusters that omit `retry`) and
-   `cfg.NormalizeElasticsearchClusterKeys()` (rejecting empty/reserved `"default"` or duplicate normalized keys).
-3. Verifies a mapper is configured.
-4. Clones `cfg.Dcp` and sets `dcpCfg.Checkpoint.Type = "manual"` **before** constructing the `go-dcp` client.
+1. Loads config via `newConfig` (file path with AST-safe `${ENV_VAR}` expansion, value, or deep-cloned pointer; `(*config.Config)(nil)` returns `"config cannot be nil"`).
+2. Verifies a mapper (`Mapper` or `BatchMapper`) is configured.
+3. Calls `cfg.NormalizeElasticsearchClusterKeys()` (rejecting empty/reserved `"default"` or duplicate normalized keys), `cfg.ApplyDefaults()` (propagating deep-cloned default `Retry` settings to named clusters that omit `retry`), and `cfg.Validate()` (enforcing bounds on batch limits, timeouts, `maxResponseBodySize`, `retry`, mTLS cert/key pairs, seed URLs with no mixed `http`/`https` or query/fragment, `rejectionLog.index`, and `collectionIndexMapping`).
+4. Parses `batchByteSizeLimit` via `config.ParseBatchByteSizeLimit`, validates `cfg.Dcp.Checkpoint.Type` (accepting `""`, `"manual"`, or `"auto"` with a warning; rejecting any other value), clones `cfg.Dcp`, and sets `dcpCfg.Checkpoint.Type = "manual"` **before** constructing the `go-dcp` client.
    (`go-dcp v1.4.2` returns a deep copy from `dcp.GetConfig()`, so mutating config after construction would be a no-op.)
 5. Constructs the `go-dcp` client (`newDcpClient`) via `dcp.NewBatchDcp` / `dcp.NewBatchDcpWithLogger` (which wraps
    `models.BatchConsumer` directly on `dcp.NewTypedDcp` inside `go-dcp v1.4.2`) with:
@@ -95,17 +99,12 @@ func main() {
 (`DiscardAllBuffered`), graceful drain (`FlushBeforeCheckpoint`), and wraps `DcpEventHandler` via `WrapEventHandler` so
 buffered micro-batches flush before the handler runs:
 
-* `BeforeRebalanceStart()` — enables `SetForceCommit(true)`, drains safely via `bulk.DrainErr()` (non-panicking), and
-  calls `bulk.FlushPendingCommit()` when no async fatal error occurred so in-flight ES writes finish before vBuckets are released.
-* `AfterRebalanceStart()` — drains any stragglers and commits safely.
-* `BeforeRebalanceEnd()` — keeps `SetForceCommit(true)`, drains safely, and flushes pending commits before topology reconciliation.
+* `BeforeRebalanceStart()` — enables `SetForceCommit(true)`, drains via `bulk.DrainErr()`, re-panics any latched non-cancellation fatal error when not closing/stopping, and otherwise calls `bulk.FlushPendingCommit()` so in-flight ES writes finish before vBuckets are released.
+* `AfterRebalanceStart()` — drains any stragglers, re-panicking non-cancellation fatal errors if active, and commits safely.
+* `BeforeRebalanceEnd()` — keeps `SetForceCommit(true)`, drains, re-panics non-cancellation fatal errors if active, and flushes pending commits before topology reconciliation.
 * `AfterRebalanceEnd()` — clears `SetForceCommit(false)`.
-* `BeforeStreamStart()` — clears `forceCommit` (`SetForceCommit(false)`) and calls `PrepareEndRebalancing()`.
-* `BeforeStreamStop()` — sets `SetForceCommit(true)`, calls `bulk.DrainErr()` (logging any fatal async error without
-  aborting `go-dcp`'s `cleanupOnce` teardown), and calls `bulk.FlushPendingCommit()` when no fatal error occurred,
-  guaranteeing in-flight bulk requests complete and checkpoints are persisted during rebalance/shutdown even when
-  `batchCommitTickerDuration` is long (including stragglers flushed synchronously by `go-dcp`'s
-  `finalizeBatchConsumerOnClose`).
+* `BeforeStreamStart()` — clears `stopping` (`SetStopping(false)`) and `forceCommit` (`SetForceCommit(false)`), and calls `PrepareEndRebalancing()`.
+* `BeforeStreamStop()` — sets `SetStopping(true)` and `SetForceCommit(true)`, calls `bulk.DrainErr()` (logging and keeping any fatal async error latched without aborting `go-dcp`'s `cleanupOnce` teardown — `connector.Start()` re-panics it on exit), and calls `bulk.FlushPendingCommit()` only when no fatal error occurred.
 
 ## End-to-End Data Flow
 

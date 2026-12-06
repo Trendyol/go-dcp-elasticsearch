@@ -70,7 +70,7 @@ elasticsearch:
   disableDiscoverNodesOnStart: false  # default: false (discovers nodes on start)
   discoverNodesInterval: 5m           # default: 5m
 
-  # Client-level retries (automatically disabled when retry.enabled is true)
+  # Client-level retries (selective bulk retries use BulkSlicesOnce per attempt)
   maxRetries: 5                       # default: math.MaxInt via ApplyDefaults (3 in NewClient when 0)
 
   # TLS (PEM byte fields CaCert/Cert/Key are Go-struct-only, yaml:"-")
@@ -92,8 +92,8 @@ elasticsearch:
 | `maxIdemponentCallAttempts` | `1` | Passed to `fasthttp.Client.MaxIdemponentCallAttempts`. |
 | `compressionEnabled` | `false` | Enables gzip compression on request bodies (`Content-Encoding: gzip`). |
 | `disableDiscoverNodesOnStart` | `false` | When `true`, skips initial `/_nodes/http` discovery during client creation. |
-| `discoverNodesInterval` | `5m` | Interval for background `/_nodes/http` discovery (`<= 0` disables periodic polling). |
-| `maxRetries` | `math.MaxInt` | Retry count on transport errors and HTTP `502`/`503`/`504` (disabled automatically when `retry.enabled` is `true`; `NewClient` defaults `0` to `3`). |
+| `discoverNodesInterval` | `5m` | Interval for background `/_nodes/http` discovery with `+0..10%` jitter (`0s` disables periodic polling; negative values and `math.MaxInt64` are rejected by `Config.Validate()`). Direct `client.NewClient` callers treat `<= 0` as disabled. |
+| `maxRetries` | `math.MaxInt` | Retry count on transport errors and HTTP `502`/`503`/`504` (`NewClient` defaults `0` to `3`). When `retry.enabled` is `true`, selective bulk retries call `BulkSlicesOnce` so non-bulk callers sharing the client retain retry/failover. |
 | `tls.skipVerify` | `false` | Sets `tls.Config.InsecureSkipVerify` (dev only). |
 | `TLS.CaCert`, `TLS.Cert`, `TLS.Key` | `nil` | PEM-encoded `[]byte` for custom CA / mTLS (**Go struct only**, tagged `yaml:"-" json:"-"`). |
 
@@ -103,11 +103,11 @@ Constructors:
 
 * `client.NewClient(cfg client.Config) (*client.Client, error)` (accepts optional `Transport http.RoundTripper` for unit-test stubbing)
 * `client.NewElasticClient(cfg *config.Config) (*client.Client, error)`
-* `client.NewElasticClientFromElasticsearch(es *config.Elasticsearch) (*client.Client, error)` — sets `DisableRetry: true` when `es.Retry != nil && es.Retry.Enabled` so the client's retry loop never shadows the selective bulk retry layer.
+* `client.NewElasticClientFromElasticsearch(es *config.Elasticsearch) (*client.Client, error)` — builds a `Client` with client-level retries intact for non-bulk callers (selective bulk retries use `BulkSlicesOnce`).
 
 Methods on `*client.Client`:
 
-* `Bulk(body io.Reader) (*Response, error)` / `BulkWithContext(ctx, body)` / `BulkSlices(ctx, slices [][]byte)` — `POST /_bulk?filter_path=errors,items.*.status,items.*.error,items.*._id,items.*._index` (`application/x-ndjson`; `BulkSlices` assembles into one pre-sized pooled buffer without per-slice `io.Reader` overhead)
+* `Bulk(body io.Reader) (*Response, error)` / `BulkWithContext(ctx, body)` / `BulkSlices(ctx, slices [][]byte)` / `BulkSlicesOnce(ctx, slices [][]byte)` — `POST /_bulk?filter_path=errors,items.*.status,items.*.error,items.*._id,items.*._index` (`application/x-ndjson`; `BulkSlices` assembles into one pre-sized pooled buffer without per-slice `io.Reader` overhead; `BulkSlicesOnce` runs a single HTTP attempt without client-level retry)
 * `Index(ctx, index, docID string, body io.Reader, refresh string) (*Response, error)` — `POST /<index>/_doc` or `PUT /<index>/_doc/<docID>`
 * `IndicesExists(ctx, index string) (*Response, error)` — `HEAD /<index>`
 * `IndicesCreate(ctx, index string, body io.Reader) (*Response, error)` — `PUT /<index>`

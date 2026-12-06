@@ -17,7 +17,7 @@ real-time. See the [tutorial docs](docs/index.md) for a chapter-by-chapter walkt
   offset ack & checkpoint commit). Existing `SetMapper` / `DefaultMapper` code gets this automatically, and
   `SetBatchMapper` exposes the micro-batch directly on the same pipeline (see [Consumer modes](#consumer-modes)).
 * **Custom routing** support (see [Chapter 2: Elasticsearch Action Document](docs/02_elasticsearch_action_document_.md)).
-* **Update multiple documents** for a DCP event with automatic fan-out chunking by `batchSizeLimit`.
+* **Update multiple documents** for a DCP event with automatic pre-append fan-out chunking by both `batchSizeLimit` and `batchByteSizeLimit` (a single action larger than `batchByteSizeLimit` still passes through in its own batch).
 * **Handling different DCP events** — mutations (`Index`, `DocUpdate`, `ScriptUpdate`), deletions, and expirations.
 * **Multiple Elasticsearch clusters** — route actions via `ClusterKey` (see [Multiple Elasticsearch clusters](#multiple-elasticsearch-clusters)).
 * **Selective per-cluster bulk retries** — retry only retryable items/statuses and transient transport errors with
@@ -198,8 +198,9 @@ variable is set), a `config.Config` value, or a `*config.Config` pointer.
 
 Check out [`go-dcp`](https://github.com/Trendyol/go-dcp#configuration).
 
-> Note: `checkpoint.type` is always overridden to `"manual"` internally so checkpoints advance only after Elasticsearch
-> bulk processing completes. `go-dcp`'s default `dcp.bufferSize` (`4mb`), `dcp.connectionBufferSize` (`1mb`), and
+> Note: `checkpoint.type` accepts `""`, `"manual"`, or `"auto"` (any other value fails `Build()`). `"auto"` logs a
+> warning and is always overridden to `"manual"` internally so checkpoints advance only after Elasticsearch bulk
+> processing completes. `go-dcp`'s default `dcp.bufferSize` (`4mb`), `dcp.connectionBufferSize` (`1mb`), and
 > `dcp.prefetch.enabled` (`false`) are kept lean by default; for high-latency WAN links or CPU-heavy custom mappers you
 > can opt into `dcp.prefetch.enabled: true` directly in your YAML config.
 
@@ -218,10 +219,15 @@ Check out [`go-dcp`](https://github.com/Trendyol/go-dcp#configuration).
 | `elasticsearch.batchByteSizeLimit`          | int, string       | no       | `10mb`            | Maximum batch byte size before flushing (e.g. `10mb` or integer bytes). |
 | `elasticsearch.maxConnsPerHost`             | *int              | no       | `512`             | Maximum concurrent connections per Elasticsearch host (`fasthttp.DefaultMaxConnsPerHost`). |
 | `elasticsearch.maxIdleConnDuration`         | *time.Duration    | no       | `10s`             | Duration after which idle keep-alive connections are closed (`fasthttp.DefaultMaxIdleConnDuration`). |
+| `elasticsearch.readTimeout`                 | *time.Duration    | no       | `30s`             | Per-request socket read timeout (positive duration). |
+| `elasticsearch.writeTimeout`                | *time.Duration    | no       | `30s`             | Per-request socket write timeout (positive duration). |
+| `elasticsearch.dialTimeout`                 | *time.Duration    | no       | `5s`              | Dual-stack TCP dial timeout (positive duration). |
+| `elasticsearch.maxConnWaitTimeout`          | *time.Duration    | no       | `5s`              | Max wait for a free connection slot before returning `fasthttp.ErrNoFreeConns` (positive duration). |
+| `elasticsearch.maxResponseBodySize`         | *int              | no       | `64 MiB`          | Maximum response body size in bytes (also bounds gzip decompression expansion; must be `< math.MaxInt`). |
 | `elasticsearch.compressionEnabled`          | boolean           | no       | `false`           | Enables gzip request body compression (trades CPU for lower network bandwidth). |
 | `elasticsearch.concurrentRequest`           | int               | no       | `4`               | Maximum number of concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`). Each request carries up to full `batchSizeLimit` / `batchByteSizeLimit`, with per-document key conflict waiting and strict FIFO offset acknowledgment. Set `1` for synchronous execution. |
 | `elasticsearch.disableDiscoverNodesOnStart` | boolean           | no       | `false`           | Disables cluster node discovery when initializing the Elasticsearch client. |
-| `elasticsearch.discoverNodesInterval`       | *time.Duration    | no       | `5m`              | Interval for periodic Elasticsearch cluster node discovery. |
+| `elasticsearch.discoverNodesInterval`       | *time.Duration    | no       | `5m`              | Interval for periodic Elasticsearch cluster node discovery with `+0..10%` jitter (`0s` disables polling; negative values are rejected). |
 | `elasticsearch.rejectionLog.index`          | string            | no       | `cbes-rejects`    | Target index name used by `RejectionLogSinkResponseHandler` (created automatically if missing). |
 | `elasticsearch.rejectionLog.includeSource`  | boolean           | no       | `false`           | Includes the rejected action's `Source` payload in rejection log documents. |
 | `elasticsearch.rejectionLog.targetCluster`  | string            | no       | `""` (default)    | Cluster key used by `RejectionLogSinkResponseHandler` to write rejection logs (empty or `"default"` targets the primary cluster). |
@@ -232,7 +238,7 @@ Check out [`go-dcp`](https://github.com/Trendyol/go-dcp#configuration).
 | `elasticsearch.retry.retryOnStatus`         | []int             | no       | `[429,502,503,504]` | HTTP status codes treated as retryable (both per-item and whole-response). All other statuses are terminal. |
 | `elasticsearch.retry.initialInterval`       | time.Duration     | no       | `200ms`           | Initial backoff before the first retry; grows exponentially with full jitter. |
 | `elasticsearch.retry.maxInterval`           | time.Duration     | no       | `5s`              | Upper bound on backoff duration between retries. |
-| `elasticsearch.clusters`                    | map[string]object | no       |                   | Optional named Elasticsearch clusters mirroring the `elasticsearch` block (`urls`, auth, `collectionIndexMapping`, `retry`, `tls`, …). Route actions via `ESActionDocument.ClusterKey`. The name `"default"` (case-insensitive) is reserved and rejected as a key in `clusters`. |
+| `elasticsearch.clusters`                    | map[string]object | no       |                   | Optional named Elasticsearch clusters (`urls`, auth, transport timeouts, `collectionIndexMapping`, `retry`, `tls`, discovery, `maxRetries`). Batching limits (`batchSizeLimit`, `batchByteSizeLimit`, `batchTickerDuration`, `batchCommitTickerDuration`, `concurrentRequest`) and `typeName` are read from the root `elasticsearch` block. Route actions via `ESActionDocument.ClusterKey`; `"default"` (case-insensitive) is reserved and rejected. |
 | `elasticsearch.tls.skipVerify`              | boolean           | no       | `false`           | Skips TLS certificate verification (`InsecureSkipVerify`). Use only in dev environments. |
 | `TLS.CaCert` *(Go struct only)*             | `[]byte`          | no       |                   | PEM-encoded CA certificate bytes (`yaml:"-"`, must be populated in Go via `config.Config`). |
 | `TLS.Cert` *(Go struct only)*               | `[]byte`          | no       |                   | PEM-encoded client certificate bytes for mTLS (`yaml:"-"`, paired with `TLS.Key`, Go struct only). |
@@ -257,7 +263,9 @@ the connector logs the error and panics (without acknowledging the batch, preser
 always panics immediately.
 
 Enabling `elasticsearch.retry` adds an optional layer that re-submits **only the retryable items** of a failed bulk
-request — both transient transport errors (`io.ErrUnexpectedEOF`, `io.EOF`, `fasthttp.ErrConnectionClosed`, `net.Error`)
+request — both transient transport errors (`io.ErrUnexpectedEOF`, `io.EOF`, `fasthttp.ErrConnectionClosed`,
+`fasthttp.ErrNoFreeConns`, `fasthttp.ErrDialTimeout`, `fasthttp.ErrTLSHandshakeTimeout`, `fasthttp.ErrTimeout`, timeout
+errors, and unwrapped `net.Error`)
 and configurable per-item / whole-response HTTP statuses (default `[429, 502, 503, 504]`) — with exponential backoff and
 full jitter. Terminal failures (e.g., `4xx` validation errors) are not retried. After `maxRetries` is exhausted,
 remaining failures are finalized once per item through `OnError` (or panic when no handler is registered).

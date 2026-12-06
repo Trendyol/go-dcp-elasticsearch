@@ -1,8 +1,8 @@
 # Grafana & Prometheus Example
 
 Local observability stack running `go-dcp-elasticsearch` with Couchbase Server (`7.6.5`), Elasticsearch (`9.2.1` by
-default; override with `ES_VERSION=7.17.28` or `8.18.1`), Prometheus (`v2.53.1`), and Grafana (`10.0.0`) with a
-pre-provisioned **Go DCP Elasticsearch Dashboard**.
+default; override with `ES_VERSION=7.17.28` or `8.18.1`), Prometheus (`v3.16.0`), and Grafana (`13.3.2`) with a
+pre-provisioned **Go DCP Elasticsearch Dashboard**. All published ports bind to `127.0.0.1` for local-only access.
 
 ## Quick Start
 

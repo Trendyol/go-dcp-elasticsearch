@@ -11,7 +11,7 @@ at-least-once offset acknowledgment and checkpoint commits.
 
 | Config Field | Default | Effect |
 |---|---|---|
-| `batchSizeLimit` | `1000` | Max events/actions per bulk request (matches CBES `actions`, capped by `batchByteSizeLimit`); also splits single-event fan-out slices into chunks of this size. |
+| `batchSizeLimit` | `1000` | Max events/actions per bulk request (matches CBES `actions`, bounded pre-append by both `batchSizeLimit` and `batchByteSizeLimit`); single actions larger than `batchByteSizeLimit` still pass through in their own batch. |
 | `batchTickerDuration` | `1s` | Max wait before flushing a partially filled micro-batch (`BatchConfig.FlushInterval` in `go-dcp`). |
 | `batchByteSizeLimit` | `10mb` | Max byte size per bulk request (integer bytes or string like `"10mb"`). |
 | `concurrentRequest` | `4` | Max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`). Each request carries up to full `batchSizeLimit` / `batchByteSizeLimit`. Set `1` for zero-goroutine synchronous mode. |
@@ -25,11 +25,11 @@ The connector drives `Bulk` through a single path (`ProcessBatch`), delegating D
 allocation, timers, and rebalance discard (`DiscardVBuckets` / `DiscardAllBuffered` / `FlushBeforeCheckpoint`) to
 `go-dcp`'s `BatchConsumer` (which runs on `TypedConsumer` under the hood):
 
-* **`ProcessBatch(count, mapAt, ackFn, commitFn)`** maps each item in the micro-batch, chunks any fan-out exceeding
-  `batchSizeLimit`, flushes whenever `batchSize >= batchSizeLimit` or `batchByteSize >= batchByteSizeLimit`, flushes
-  remaining buffered actions at the end of the micro-batch, and updates `ProcessLatencyMs` (and
-  `cbgo_elasticsearch_connector_latency_seconds`) upon Elasticsearch bulk completion using the batch's latest non-zero
-  `EventTime` (clamped `>= 0`).
+* **`ProcessBatch(count, mapAt, ackFn, commitFn)`** maps each item in the micro-batch, chunks any fan-out pre-append
+  via `wouldExceedLimit` whenever adding an action would exceed `batchSizeLimit` or `batchByteSizeLimit` (a single
+  action larger than `batchByteSizeLimit` still passes through in its own batch), flushes remaining buffered actions at
+  the end of the micro-batch, and updates `ProcessLatencyMs` (and `cbgo_elasticsearch_connector_latency_seconds`) upon
+  Elasticsearch bulk completion using the batch's latest non-zero `EventTime` (clamped `>= 0`).
   * When `concurrentRequest > 1` (default `4`), `ProcessBatch` delegates to **`processBatchPipelined`** (`bulkPipeline`
     in `elasticsearch/bulk/pipeline.go`) so mapping/encoding of the next batch overlaps with up to `concurrentRequest`
     in-flight full bulk HTTP requests.
@@ -68,23 +68,27 @@ CBES's `concurrentRequests` semantics:
 * **Strict FIFO offset acknowledgment (`pendingAcks`):** Completed slots set `entry.done = true` and call
   `drainReadyAcksLocked`, serialized by an `acking` turn flag so `ackFn()` / `commitAfterAck()` run strictly in
   submission order without holding `pipeline.mu`.
-* **Draining (`Drain` / `drainNoPanic`) & shutdown stragglers:** `Drain()` waits for all in-flight slots and FIFO acks
-  to finish and re-panics any recorded `fatalErr` (called from `DcpEventHandler.BeforeRebalanceStart` and
-  `BeforeStreamStop`). When `forceCommit` is `true` (e.g., straggler batches during `finalizeBatchConsumerOnClose`),
-  `processBatchPipelined` calls `Drain()` synchronously before returning. `Close()` calls `drainNoPanic()` before
-  `flushMessages()` so shutdown cleanup never double-panics or deadlocks.
+* **Draining (`Drain` / `DrainErr`) & shutdown stragglers:** `Drain()` waits for active `ProcessBatch` mappers,
+  in-flight slots, and FIFO acks to finish and re-panics any recorded `fatalErr`. `DrainErr()` drains without panicking
+  and **keeps `fatalErr` latched** (`DcpEventHandler` rebalance hooks re-panic latched non-cancellation errors when
+  active; `BeforeStreamStop` keeps them latched so `go-dcp`'s `cleanupOnce` finishes cleanup and `connector.Start()`
+  re-panics on exit). When `forceCommit` is `true`, `processBatchPipelined` calls `Drain()` during active rebalances
+  and `DrainErr()` during stream stop/close. Shutdown cancellations (`context.Canceled`) skip `finalizeProcess` /
+  `OnError` / `OnAfterBulk` and leave the batch unacknowledged (even when a `SinkResponseHandler` is installed).
 
 ## Deduplication, Arena Encoding & Buffer Reuse
 
 * **Reusable contiguous NDJSON arena (`ndjsonArena`):** Encoded Bulk API lines are appended sequentially into a single
   contiguous `[]byte` arena (per `batchSlot` in pipelined mode, or per `Bulk` in synchronous mode — reset via `[:0]`
-  after each flush and dropped only if capacity exceeds `16 MiB`), paired with a reused `batchItems` backing slice and
-  zero-allocation `helper.AppendEscapedPredefinedBytes` escaping — eliminating per-document `sync.Pool` boxing and heap
-  allocations.
-* **In-batch deduplication (`batchKeys`):** Each prepared action's composite key (`[clusterKey::]<id>:<index>[:<routing>]`)
-  is built in a reusable scratch buffer (`keyBuf`) without `fmt.Sprintf`. Later updates to the same key overwrite the
-  existing slot in place and update `batchByteSize` / `batchBytes`. On reset, `clear(batchKeys)` retains hash-table
-  buckets across batches (shrinking only when oversized).
+  after each flush and dropped only if capacity exceeds `16 MiB`, or detached along with `batch`/`batchItems`/`actions`
+  when a `SinkResponseHandler` is installed so retained pointers stay valid), paired with a reused `batchItems` backing
+  slice and zero-allocation RFC 8259 `helper.AppendEscapedJSONString` escaping — eliminating per-document `sync.Pool`
+  boxing and heap allocations.
+* **In-batch deduplication (`batchKeys`):** Each prepared action's collision-free uvarint length-prefixed composite key
+  over `(normalized clusterKey, ID, IndexName, optional Routing)` (`appendActionKey`) is built in a reusable scratch
+  buffer (`keyBuf`) without `fmt.Sprintf`. Later updates to the same key overwrite the existing slot in place and update
+  `batchByteSize` / `batchBytes`. On reset, `clear(batchKeys)` retains hash-table buckets across batches (shrinking
+  only when oversized). Per-item bulk response errors are tracked strictly by **position** (`map[int]string`).
 * **Rebalance discard:** Handled natively inside `go-dcp`'s `BatchConsumer` (`DiscardVBuckets` compacts retained items
   into a fresh arena on incremental rebalance; `DiscardAllBuffered` drops unacked events on forced-full rebalance or
   checkpoint reset).
@@ -114,17 +118,19 @@ Inside `sendBatch()` (called directly by pipelined `executeBatch()` and wrapped 
 
 Implemented across `elasticsearch/bulk/bulk.go` and `elasticsearch/bulk/retry.go`, each cluster partition selects between two request loops:
 
-* **`retry.enabled == false` (`requestFunc`):** Calls `esClient.BulkSlices` (thread-safe across concurrent clusters),
-  runs up to `esSettings.MaxRetries` total attempts (`maxRetries - 1` retries with exponential backoff) on
-  `io.ErrUnexpectedEOF`, parses errors with `hasResponseError`, and calls `finalizeProcess`. (Client-level
-  `502`/`503`/`504` & transport retries remain enabled per `esSettings.MaxRetries` with exponential backoff once all
-  pool nodes have been tried.)
+* **`retry.enabled == false` (`requestFunc`):** Calls `esClient.BulkSlices` (thread-safe across concurrent clusters).
+  When `esClient.RetryEnabled()` is `true`, executes a single outer call (client-level retries handle transport errors
+  including `io.ErrUnexpectedEOF` and HTTP `502`/`503`/`504` up to `esSettings.MaxRetries`, avoiding quadratic nested
+  retries). When the client has retries disabled (`DisableRetry: true`), runs up to `max(maxRetries, 1)` attempts on
+  `io.ErrUnexpectedEOF`. Parses errors with `hasResponseError` and calls `finalizeProcess`.
 * **`retry.enabled == true` (`requestFuncWithRetry` / `retryBulk`):**
-  * Submits pending action slices via `esClient.BulkSlices`, reusing the `reqBytes` slice across retry attempts.
+  * Submits pending action slices via `esClient.BulkSlicesOnce` (single-attempt HTTP call so non-bulk callers sharing
+    the `Client`, such as `RejectionLogSinkResponseHandler`, keep client-level retries enabled), reusing `reqBytes`.
   * Re-submits **only** the pending indexes that failed with a retryable transport error (`io.ErrUnexpectedEOF`,
     `io.EOF`, `fasthttp.ErrConnectionClosed`, `fasthttp.ErrNoFreeConns`, `fasthttp.ErrDialTimeout`,
-    `fasthttp.ErrTLSHandshakeTimeout`, or `net.Error`), a retryable whole-response HTTP status, or a retryable
-    per-item HTTP status inside an HTTP 200 `"errors": true` body (default `[429, 502, 503, 504]`).
+    `fasthttp.ErrTLSHandshakeTimeout`, `fasthttp.ErrTimeout`, timeout errors, or unwrapped `net.Error`), a retryable
+    whole-response HTTP status, or a retryable per-item HTTP status inside an HTTP 200 `"errors": true` body (default
+    `[429, 502, 503, 504]`).
   * Uses exponential backoff capped at `maxInterval` with **full jitter** (`[0, backoff]`) between attempts. Backoff
     sleeps occupy the active pipeline slot (or hold `flushLock` when `concurrentRequest <= 1`).
   * Terminal failures are recorded immediately without retrying. Every item is finalized **once** via `finalizeProcess`
@@ -142,12 +148,14 @@ Implemented across `elasticsearch/bulk/bulk.go` and `elasticsearch/bulk/retry.go
 * **`StartBulk()`** *(exported compatibility helper for direct `AddActions` callers)*: Lazily creates `batchTicker`
   under `flushLock` (returning immediately if `stopCh` is already closed) and stops it via `defer` on exit.
 * **`SetForceCommit(bool)`**: Forces `commitAfterAck` and `CheckAndCommit` to commit immediately regardless of
-  `batchCommitTicker` (used during `BeforeStreamStop`).
-* **Panic-safe locking:** `addActionsUnderLock`, `flushPendingUnderLock`, and `appendAndFlushIfNeeded` all use
-  `defer b.flushLock.Unlock()` so panics in `flushLocked()` or `prepareActionLocked()` never deadlock `Close()`.
-* **Idempotent `Close()`:** Uses `sync.Once` (`closeOnce`) to close `stopCh` and stop `batchTicker` /
-  `batchCommitTicker` safely across repeated calls, calls `drainNoPanic()` to finish any in-flight pipelined slots
-  without double-panicking, and then performs a final `flushMessages()`.
+  `batchCommitTicker` (used during `BeforeRebalanceStart`, `BeforeRebalanceEnd`, and `BeforeStreamStop`).
+* **Panic-safe locking:** `addActionsUnderLock`, `flushPendingUnderLock`, `enqueueBatchActions`, `flushMessagesForClose`,
+  and `runCommitLocked` all use `defer` unlocks so panics in `flushLocked()`, `prepareActionLocked()`, or `commit()`
+  never deadlock `Close()`.
+* **Bounded idempotent `Close()`:** Uses `sync.Once` (`closeOnce`) to close `stopCh`, wakes any blocked pipeline
+  submitter, arms the `15s` `shutdownDrainTimeout` timer (triggering `Cancel()` via `defer`-cleaned timer) **before**
+  acquiring `flushLock` and waiting on `loopsWG.Wait()`, calls `DrainErr()`, and runs `flushMessagesForClose(skipCommit)`
+  (skipping checkpoint commits whenever a fatal error or shutdown cancellation occurred).
 
 ## Sequence Diagram
 

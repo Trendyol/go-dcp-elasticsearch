@@ -1,17 +1,16 @@
 .PHONY: default init clean linter lint lint-changed fmt test test-integration coverage build-examples compose compose-down tidy
 
-default: init
+default: test
 
 init:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-	go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.53.0
 
 clean:
 	rm -rf ./build ./mocks coverage.out coverage.txt coverage.html
 
 linter:
-	fieldalignment -fix ./...
 	golangci-lint run -c .golangci.yml --timeout=5m -v --fix
+	(cd test/integration && golangci-lint run --config=../../.golangci.yml --timeout=5m -v --fix .)
 
 lint:
 	golangci-lint run -c .golangci.yml --timeout=5m -v
@@ -19,9 +18,11 @@ lint:
 
 lint-changed:
 	golangci-lint run -c .golangci.yml --new-from-rev=HEAD --timeout=5m
+	(cd test/integration && golangci-lint run --config=../../.golangci.yml --new-from-rev=HEAD --timeout=5m .)
 
 fmt:
 	golangci-lint fmt -c .golangci.yml
+	(cd test/integration && golangci-lint fmt --config=../../.golangci.yml .)
 
 test:
 	go test -race -count=1 ./...

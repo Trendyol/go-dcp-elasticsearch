@@ -56,9 +56,10 @@ Common customization patterns:
 * **Partial / script updates:** Use `document.NewDocUpdateAction` (`example/doc-update/main.go`) or
   `document.NewScriptUpdateAction` (`example/script-update/main.go`).
 * **Fan-out (multiple actions per event):** Return multiple `ESActionDocument` values (typically with explicit index
-  names via `New*ActionWithIndexName`). When `len(actions) > batchSizeLimit`, the
-  [Bulk Processor](06_bulk_processor_.md) automatically chunks them while deferring offset acknowledgment until the
-  **last** chunk finishes.
+  names via `New*ActionWithIndexName`). When appending an action would exceed `batchSizeLimit` or `batchByteSizeLimit`,
+  the [Bulk Processor](06_bulk_processor_.md) automatically chunks them (a single action larger than
+  `batchByteSizeLimit` still passes through in its own batch) while deferring offset acknowledgment until the **last**
+  chunk finishes. Returned `ID`, `Source`, and `*Routing` values must not be mutated after returning from the mapper.
 * **Multi-cluster routing:** Set `action.ClusterKey` to a named cluster from `elasticsearch.clusters` (see
   `example/multi-cluster/main.go`). Leave empty (or `"default"`) for the primary cluster.
 * **Tracing:** `event.ListenerTrace` is always non-nil, so `child := event.ListenerTrace.CreateChildTrace("map", nil)`
