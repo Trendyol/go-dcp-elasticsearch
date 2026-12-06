@@ -2,16 +2,17 @@ module integration-test-example
 
 go 1.26.0
 
+toolchain go1.26.11
+
 replace github.com/Trendyol/go-dcp-elasticsearch => ../../.
 
 require (
+	github.com/Trendyol/go-dcp v1.4.2
 	github.com/Trendyol/go-dcp-elasticsearch v0.0.0
-	github.com/elastic/go-elasticsearch/v7 v7.17.10
-	github.com/json-iterator/go v1.1.12
+	github.com/couchbase/gocbcore/v10 v10.10.1
 )
 
 require (
-	github.com/Trendyol/go-dcp v1.4.1 // indirect
 	github.com/ansrivas/fiberprometheus/v2 v2.18.0 // indirect
 	github.com/asaskevich/EventBus v0.0.0-20200907212545-49d423059eef // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
@@ -21,7 +22,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.2.0 // indirect
 	github.com/cloudwego/base64x v0.1.7 // indirect
-	github.com/couchbase/gocbcore/v10 v10.10.0 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/emicklei/go-restful/v3 v3.14.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
@@ -45,6 +45,7 @@ require (
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
+	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect

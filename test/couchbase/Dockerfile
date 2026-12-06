@@ -1,9 +1,8 @@
-FROM couchbase:7.6.3
+ARG COUCHBASE_IMAGE=couchbase/server:7.6.5
+FROM ${COUCHBASE_IMAGE}
 
-ADD configure.sh /configure.sh
-RUN chmod +x /configure.sh
-RUN echo " image starting"
+COPY --chmod=0755 configure.sh /configure.sh
 
-EXPOSE 8091 8092 8093 8094 8095 8096 11207 11210 11211
+EXPOSE 8091 11210
 
 CMD ["/configure.sh"]
