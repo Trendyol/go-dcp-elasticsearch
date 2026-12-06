@@ -1,106 +1,55 @@
 ## Contribution Guidelines
 
-Thank you for your interest in go-dcp-elasticsearch!
+Thank you for your interest in `go-dcp-elasticsearch`!
 
-This project welcomes contributions and suggestions. Most contributions require you to signoff on your commits. Please
-follow the instructions provided below.
-
-Contributions come in many forms: submitting issues, writing code, participating in discussions and community calls.
-
-This document provides the guidelines for how to contribute to the project.
+Contributions come in many forms: submitting issues, writing code, improving documentation, and participating in discussions.
 
 ### Issues
 
-This section describes the guidelines for submitting issues
-
-**Issue Types**
-
 There are 2 types of issues:
 
-- Issue/Bug: You've found a bug with the code, and want to report it, or create an issue to track the bug.
-- Issue/Feature: You have something on your mind, which requires input form others in a discussion, before it eventually
-  manifests as a proposal.
+- **Issue/Bug:** You've found a bug with the code and want to report it or track a fix.
+- **Issue/Feature:** You have an enhancement idea that benefits from input from others before implementing a proposal.
 
 ### Before You File
 
-Before you file an issue, make sure you've checked the following:
+1. **Check for existing issues:** Search open issues to avoid duplicates. Add comments or reactions (👍 / 👎) on existing issues.
+2. **For bugs:** Verify it is not an environment issue (for example, check that your configuration is valid and network connections are reachable).
+3. **For security vulnerabilities:** Do **not** open a public issue — see [SECURITY.md](SECURITY.md) for private reporting instructions.
 
-1. Check for existing issues
-   Before you create a new issue, please do a search in open issues to see if the issue or feature request has already
-   been filed.
+### Local Development & Verification
 
-If you find your issue already exists, make relevant comments and add your reaction. Use a reaction:
-👍 up-vote
-👎 down-vote
+- **Go version:** `1.26` (`toolchain go1.26.11` in `go.mod`).
+- **Default branch:** `master`.
+- **Install tools:** `make init` (installs `golangci-lint` `v2.15.0` and `fieldalignment`).
+- **Format & lint:** `make fmt`, `make lint` (or `make lint-changed` for modified files).
+- **Unit tests:** `make test` (`go test -race -count=1 ./...`) and `make coverage`.
+- **Examples:** `make build-examples`.
+- **Live integration tests:** `make compose`, `make test-integration`, and `make compose-down`.
 
-2. For bugs
-   Check it's not an environment issue. For example, if your configurations correct or network connections is alive.
+### Pull Requests
 
-### Contributing to go-dcp-elasticsearch
+- Raise or reference an issue describing the change when appropriate.
+- Fork the repository and create a branch off `master`.
+- Implement your change along with targeted unit/regression tests.
+- Update relevant documentation (`README.md`, `docs/`) if behavior or configuration changes.
+- Open a PR against `master` (use GitHub Draft PRs for early work-in-progress feedback).
+- Ensure CI checks (`lint`, `build`, `unit-tests`, and `integration`) pass.
 
-Pull Requests
-All contributions come through pull requests. To submit a proposed change, we recommend following this workflow:
+### Developer Certificate of Origin (DCO)
 
-- Make sure there's an issue (bug or feature) raised, which sets the expectations for the contribution you are about to
-  make.
-- Fork the relevant repo and create a new branch
-- Create your change
-- Code changes require tests
-- Update relevant documentation for the change
-- Commit sign-off and open a PR
-- Wait for the CI process to finish and make sure all checks are green
-- A maintainer of the project will be assigned, and you can expect a review within a few days
+By contributing to this project, you certify that you have the right to submit the code under the project's [LICENSE](LICENSE). Adding a `Signed-off-by` trailer (`git commit -s`) is welcomed (not currently enforced by an automated CI gate):
 
-### Use work-in-progress PRs for early feedback
+```text
+Signed-off-by: Random X Developer <random@developer.example.org>
+```
 
-A good way to communicate before investing too much time is to create a "Work-in-progress" PR and share it with your
-reviewers. The standard way of doing this is to add a "[WIP]" prefix in your PR's title and assign the do-not-merge
-label. This will let people looking at your PR know that it is not well baked yet.
+### Use of Third-Party Code
 
-### Developer Certificate of Origin: Signing your work
+- Third-party code must include compatible licenses.
 
-**Every commit needs to be signed**
-
-The Developer Certificate of Origin (DCO) is a lightweight way for contributors to certify that they wrote or otherwise
-have the right to submit the code they are contributing to the project. Here is the full text of the DCO, reformatted
-for readability:
-
-By making a contribution to this project, I certify that:
-
-    (a) The contribution was created in whole or in part by me and I have the right to submit it under the open source license indicated in the file; or
-
-    (b) The contribution is based upon previous work that, to the best of my knowledge, is covered under an appropriate open source license and I have the right under that license to submit that work with modifications, whether created in whole or in part by me, under the same open source license (unless I am permitted to submit under a different license), as indicated in the file; or
-
-    (c) The contribution was provided directly to me by some other person who certified (a), (b) or (c) and I have not modified it.
-
-    (d) I understand and agree that this project and the contribution are public and that a record of the contribution (including all personal information I submit with it, including my sign-off) is maintained indefinitely and may be redistributed consistent with this project or the open source license(s) involved.
-
-Contributors sign-off that they adhere to these requirements by adding a Signed-off-by line to commit messages.
-
-This is my commit message
-
-    Signed-off-by: Random X Developer <random@developer.example.org>
-
-Git even has a -s command line option to append this automatically to your commit message:
-
-    $ git commit -s -m 'This is my commit message'
-
-Each Pull Request is checked whether or not commits in a Pull Request do contain a valid Signed-off-by line.
-
-I didn't sign my commit, now what?!
-No worries - You can easily replay your changes, sign them and force push them!
-
-    git checkout <branch-name>
-    git commit --amend --no-edit --signoff
-    git push --force-with-lease <remote-name> <branch-name>
-
-### Use of Third-party code
-
-- Third-party code must include licenses.
-
-**Thank You!** - Your contributions to open source, large or small, make projects like this possible. Thank you for
-taking the time to contribute.
+**Thank you!** Contributions to open source, large or small, make projects like this possible.
 
 ### Code of Conduct
 
-This project has adopted the Contributor Covenant Code of Conduct
+This project follows the [Contributor Covenant Code of Conduct](https://www.contributor-covenant.org/).

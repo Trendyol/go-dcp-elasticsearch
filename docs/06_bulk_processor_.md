@@ -1,285 +1,210 @@
 # Chapter 6: Bulk Processor
 
-Welcome back! In our journey so far, we've seen how the `go-dcp-elasticsearch` connector works with raw changes from Couchbase ([Chapter 1: Couchbase Event](01_couchbase_event_.md)), how the [Mapper](05_mapper_.md) translates these changes into specific instructions for Elasticsearch ([Chapter 2: Elasticsearch Action Document](02_elasticsearch_action_document_.md)), and how the [Connector](03_connector_.md) orchestrates this flow using a [Config](04_config_.md).
+Sending one HTTP request to Elasticsearch per Couchbase change would overwhelm both the connector and Elasticsearch.
+The **Bulk Processor** (`elasticsearch/bulk/bulk.go`, `elasticsearch/bulk/pipeline.go`, and `elasticsearch/bulk/retry.go`)
+prepares, deduplicates, partitions across clusters, encodes as newline-delimited JSON (NDJSON), pipelines up to
+`concurrentRequest` full HTTP bulk requests via Elasticsearch's Bulk API (with optional selective retries), updates
+Prometheus metrics, invokes [Sink Response Handler](08_sink_response_handler_.md) callbacks, and coordinates strict FIFO
+at-least-once offset acknowledgment and checkpoint commits.
 
-Now, consider this: If your Couchbase database is very active, you might have hundreds or even thousands of document changes happening every second. If the connector were to send each resulting [Elasticsearch Action Document](02_elasticsearch_action_document_.md) to Elasticsearch individually, it would generate an enormous number of network requests. This would be incredibly inefficient and could quickly overload both your connector and your Elasticsearch cluster.
+## Configuration
 
-This is the problem the **Bulk Processor** solves.
+| Config Field | Default | Effect |
+|---|---|---|
+| `batchSizeLimit` | `1000` | Max events/actions per bulk request (matches CBES `actions`, capped by `batchByteSizeLimit`); also splits single-event fan-out slices into chunks of this size. |
+| `batchTickerDuration` | `1s` | Max wait before flushing a partially filled micro-batch (`BatchConfig.FlushInterval` in `go-dcp`). |
+| `batchByteSizeLimit` | `10mb` | Max byte size per bulk request (integer bytes or string like `"10mb"`). |
+| `concurrentRequest` | `4` | Max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`). Each request carries up to full `batchSizeLimit` / `batchByteSizeLimit`. Set `1` for zero-goroutine synchronous mode. |
+| `batchCommitTickerDuration` | `5s` | Periodic asynchronous checkpoint commit interval driven by `StartCommitLoop()`. Set `0s` explicitly to commit synchronously after every flushed batch. Always force-flushed on rebalance start / stream stop. |
+| `maxRetries` | `math.MaxInt` | Per-request retry limit for `io.ErrUnexpectedEOF` (and ES client transport retries) when `retry.enabled` is `false`. |
+| `retry.*` | disabled | Optional per-cluster selective retry layer (see [Selective Retry Layer](#selective-retry-layer)). |
 
-## What is the Bulk Processor?
+## Entry Point & At-Least-Once Ordering
 
-The **Bulk Processor** is like a smart post office for your [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s. Instead of taking each "letter" (an [Elasticsearch Action Document](02_elasticsearch_action_document_.md)) and running to the nearest post box immediately, the Bulk Processor collects multiple letters into a "mailbag" (a batch). It then waits until the mailbag is full enough or until a certain amount of time has passed, and only then does it send the entire mailbag to the main post office (Elasticsearch) in one trip (a single Bulk API request).
+The connector drives `Bulk` through a single path (`ProcessBatch`), delegating DCP event staging, per-batch arena
+allocation, timers, and rebalance discard (`DiscardVBuckets` / `DiscardAllBuffered` / `FlushBeforeCheckpoint`) to
+`go-dcp`'s `BatchConsumer` (which runs on `TypedConsumer` under the hood):
 
-Its primary job is to:
+* **`ProcessBatch(count, mapAt, ackFn, commitFn)`** maps each item in the micro-batch, chunks any fan-out exceeding
+  `batchSizeLimit`, flushes whenever `batchSize >= batchSizeLimit` or `batchByteSize >= batchByteSizeLimit`, flushes
+  remaining buffered actions at the end of the micro-batch, and updates `ProcessLatencyMs` (and
+  `cbgo_elasticsearch_connector_latency_seconds`) upon Elasticsearch bulk completion using the batch's latest non-zero
+  `EventTime` (clamped `>= 0`).
+  * When `concurrentRequest > 1` (default `4`), `ProcessBatch` delegates to **`processBatchPipelined`** (`bulkPipeline`
+    in `elasticsearch/bulk/pipeline.go`) so mapping/encoding of the next batch overlaps with up to `concurrentRequest`
+    in-flight full bulk HTTP requests.
+  * When `concurrentRequest <= 1`, `ProcessBatch` runs synchronously on the consumer goroutine under `flushLock` with no
+    extra goroutines.
+* **Ordering & at-least-once guarantee:** `ackFn()` (`batch.Ack()`) runs in **strict FIFO order** and **only after**
+  all Elasticsearch bulk requests for that batch (and all earlier batches) succeed (or are handled by
+  `SinkResponseHandler`), followed by `commitAfterAck(commitFn)`.
+  * In synchronous mode (`concurrentRequest <= 1`), an unhandled bulk failure resets the batch, releases `flushLock` via
+    `defer`, logs the error, and panics immediately — zero acks and zero commits occur.
+  * In pipelined mode (`concurrentRequest > 1`), `executeSlotSafe` recovers any panic into `pipeline.fatalErr`, marks
+    the entry failed so `drainReadyAcksLocked` halts all subsequent FIFO acks/commits, and re-panics on the next
+    `acquireSlot` / `submit` / `submitSkipped` / `Drain()` call after in-flight requests wind down.
+* **All-skipped batches:** When every item in a micro-batch produces zero actions, no Elasticsearch request is sent.
+  In pipelined mode, `submitSkipped` enqueues a pre-completed entry behind any earlier in-flight `pendingAcks` (or acks
+  immediately when idle) so skipped batches never overtake earlier unacked batches.
+* **Backwards-compatible exported methods:** `AddActions` and `StartBulk` remain exported on `elasticsearch/bulk.Bulk`
+  for direct subpackage callers (`StartBulk` allocates `batchTicker` lazily only when invoked, so the connector incurs
+  no unused timer).
 
-1.  **Collect:** Receive [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s generated by the [Mapper](05_mapper.md).
-2.  **Batch:** Group these actions together based on configured limits (like number of actions or total size).
-3.  **Format:** Convert the batch of actions into the specific format required by Elasticsearch's efficient [Bulk API](https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-bulk.html).
-4.  **Send:** Send the formatted batch as a single HTTP request to Elasticsearch using the [Elasticsearch Client](07_elasticsearch_client_.md).
-5.  **Manage Checkpoints:** Crucially, after a batch is successfully processed by Elasticsearch, the Bulk Processor tells the underlying `go-dcp` library to commit the checkpoint, acknowledging that the [Couchbase Event](01_couchbase_event_.md)s corresponding to those actions have been successfully replicated.
+## Pipelined Concurrency (`elasticsearch/bulk/pipeline.go`)
 
-By sending actions in batches, the Bulk Processor drastically reduces the overhead of making many small network requests, significantly improving the overall performance and throughput of the data replication process.
+When `concurrentRequest > 1`, `NewBulk` attaches a `bulkPipeline` (`maxInFlight = concurrentRequest`) matching Java
+CBES's `concurrentRequests` semantics:
 
-## Core Use Case: Efficiently Sending Batches
+* **Reusable `batchSlot` pool (`freeSlots`):** Each slot owns an isolated `ndjsonArena`, `keyBuf`, `batchItems`,
+  `batch`, and `batchKeys`. Up to `maxInFlight + 1` slots are retained so the producer maps and encodes the next batch
+  while `maxInFlight` HTTP requests are in flight. Each slot resets after completion (retaining hash buckets and arena
+  capacity up to `16 MiB`).
+* **Full requests per slot:** Every HTTP request carries up to the full `batchSizeLimit` actions / `batchByteSizeLimit`
+  bytes — batches are **not** subdivided by `concurrentRequest`.
+* **Per-document write ordering (`activeKeys`):** Before launching a slot goroutine (`runSlot`), `submit` blocks on a
+  `sync.Cond` while `inFlight >= maxInFlight` or `hasKeyConflictLocked(slot.batchKeys)` detects any composite key
+  currently in flight (iterating whichever map is smaller). Overlapping updates to the same document always execute in
+  strict DCP arrival order.
+* **Strict FIFO offset acknowledgment (`pendingAcks`):** Completed slots set `entry.done = true` and call
+  `drainReadyAcksLocked`, serialized by an `acking` turn flag so `ackFn()` / `commitAfterAck()` run strictly in
+  submission order without holding `pipeline.mu`.
+* **Draining (`Drain` / `drainNoPanic`) & shutdown stragglers:** `Drain()` waits for all in-flight slots and FIFO acks
+  to finish and re-panics any recorded `fatalErr` (called from `DcpEventHandler.BeforeRebalanceStart` and
+  `BeforeStreamStop`). When `forceCommit` is `true` (e.g., straggler batches during `finalizeBatchConsumerOnClose`),
+  `processBatchPipelined` calls `Drain()` synchronously before returning. `Close()` calls `drainNoPanic()` before
+  `flushMessages()` so shutdown cleanup never double-panics or deadlocks.
 
-The core use case is automatic and continuous batching of [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s and sending them to Elasticsearch as efficiently as possible. You don't manually interact with the batching process event-by-event in your code. The Bulk Processor handles it in the background.
+## Deduplication, Arena Encoding & Buffer Reuse
 
-## How to Configure the Bulk Processor
+* **Reusable contiguous NDJSON arena (`ndjsonArena`):** Encoded Bulk API lines are appended sequentially into a single
+  contiguous `[]byte` arena (per `batchSlot` in pipelined mode, or per `Bulk` in synchronous mode — reset via `[:0]`
+  after each flush and dropped only if capacity exceeds `16 MiB`), paired with a reused `batchItems` backing slice and
+  zero-allocation `helper.AppendEscapedPredefinedBytes` escaping — eliminating per-document `sync.Pool` boxing and heap
+  allocations.
+* **In-batch deduplication (`batchKeys`):** Each prepared action's composite key (`[clusterKey::]<id>:<index>[:<routing>]`)
+  is built in a reusable scratch buffer (`keyBuf`) without `fmt.Sprintf`. Later updates to the same key overwrite the
+  existing slot in place and update `batchByteSize` / `batchBytes`. On reset, `clear(batchKeys)` retains hash-table
+  buckets across batches (shrinking only when oversized).
+* **Rebalance discard:** Handled natively inside `go-dcp`'s `BatchConsumer` (`DiscardVBuckets` compacts retained items
+  into a fresh arena on incremental rebalance; `DiscardAllBuffered` drops unacked events on forced-full rebalance or
+  checkpoint reset).
 
-You don't instantiate the Bulk Processor directly in your main application code. It's created and managed by the [Connector](03_connector_.md). However, you *configure* its behavior using the [Config](04_config_.md).
+## Multi-Cluster Partitioning, Fast Response Parsing & Metrics
 
-The relevant settings are found within the `elasticsearch` section of your `config.yml`:
+Inside `sendBatch()` (called directly by pipelined `executeBatch()` and wrapped by synchronous `bulkRequest()`):
 
-```yaml
-elasticsearch:
-  # ... other ES settings ...
+1. **Single-cluster fast path:** When only the default cluster (`""`) is configured, `sendBatch()` skips map grouping,
+   key normalization, sorting, and the outer `errgroup`, calling `bulkRequestPartitionForCluster("", ...)` directly.
+2. **Multi-cluster path:** Buffered items are grouped by normalized `ClusterKey`, sorted deterministically, and sent
+   concurrently via `errgroup.Group` using each cluster's `*client.Client` and resolved settings (recovering any
+   goroutine panic inside `errgroup` and re-panicking deterministically after `eg.Wait()`).
+3. Each cluster partition is submitted as **one full bulk request** via `client.BulkSlices` (a single pre-sized pooled
+   buffer with `filter_path=errors,items.*.status,items.*.error,items.*._id,items.*._index` to strip unused ES response
+   fields). Metadata fields (`_index`, `_id`, `routing`, `_type`) are RFC 8259 JSON-escaped and multi-line document
+   sources are compacted to preserve single-line NDJSON framing. Items marked `IsSkipped` during `OnBeforeBulk` are
+   omitted by `getBytes`/`getActions`.
+4. **Streaming error parser:** `parseBulkItemErrorsBytesWithCount` validates the full root JSON object with a pooled
+   `jsoniter.ConfigFastest` iterator (requiring `"errors"`, rejecting truncated/trailing data, validating `"items"`
+   array length when present, and failing when `"errors": true` reports no item errors), materializing only failed items.
+5. **Batched metric counting:** `finalizeProcess` updates per-index counters inline under a **single** `LockMetrics()`
+   acquisition per cluster partition request (instead of spawning a goroutine per document), skipping key construction
+   when `len(errorData) == 0`, then invokes `OnSuccess`/`OnError` outside the metrics lock.
 
-  # Settings for the Bulk Processor
-  batchSizeLimit: 1000        # Maximum number of actions in a batch
-  batchTickerDuration: 10s    # Maximum time to wait before sending a batch
-  batchByteSizeLimit: 10mb    # Maximum size of a batch in bytes
-  concurrentRequest: 5        # Number of batches to send concurrently
+## Selective Retry Layer
 
-  # Optional: How often to commit checkpoints back to Couchbase
-  # This can be different from the batch sending frequency
-  # batchCommitTickerDuration: 5s # Checkpoint frequency (if different from batchTickerDuration)
-```
+Implemented across `elasticsearch/bulk/bulk.go` and `elasticsearch/bulk/retry.go`, each cluster partition selects between two request loops:
 
-Let's look at what these settings mean:
+* **`retry.enabled == false` (`requestFunc`):** Calls `esClient.BulkSlices` (thread-safe across concurrent clusters),
+  runs up to `esSettings.MaxRetries` total attempts (`maxRetries - 1` retries with exponential backoff) on
+  `io.ErrUnexpectedEOF`, parses errors with `hasResponseError`, and calls `finalizeProcess`. (Client-level
+  `502`/`503`/`504` & transport retries remain enabled per `esSettings.MaxRetries` with exponential backoff once all
+  pool nodes have been tried.)
+* **`retry.enabled == true` (`requestFuncWithRetry` / `retryBulk`):**
+  * Submits pending action slices via `esClient.BulkSlices`, reusing the `reqBytes` slice across retry attempts.
+  * Re-submits **only** the pending indexes that failed with a retryable transport error (`io.ErrUnexpectedEOF`,
+    `io.EOF`, `fasthttp.ErrConnectionClosed`, `fasthttp.ErrNoFreeConns`, `fasthttp.ErrDialTimeout`,
+    `fasthttp.ErrTLSHandshakeTimeout`, or `net.Error`), a retryable whole-response HTTP status, or a retryable
+    per-item HTTP status inside an HTTP 200 `"errors": true` body (default `[429, 502, 503, 504]`).
+  * Uses exponential backoff capped at `maxInterval` with **full jitter** (`[0, backoff]`) between attempts. Backoff
+    sleeps occupy the active pipeline slot (or hold `flushLock` when `concurrentRequest <= 1`).
+  * Terminal failures are recorded immediately without retrying. Every item is finalized **once** via `finalizeProcess`
+    after the retry loop finishes.
+  * If any errors remain after `maxRetries`, returns an aggregated error so the no-handler panic path still triggers.
 
-| Config Field          | Description                                                                                                                               | Default      |
-| :-------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :----------- |
-| `batchSizeLimit`      | The maximum number of [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s to collect before sending a batch.          | 1000         |
-| `batchTickerDuration` | The maximum amount of time to wait (since the last batch was sent) before sending the current batch, regardless of its size.           | 10 seconds   |
-| `batchByteSizeLimit`  | The maximum total byte size of the requests in a batch before sending. This prevents sending batches that are too large for Elasticsearch. | 10 MB        |
-| `concurrentRequest`   | How many batches the Bulk Processor is allowed to send to Elasticsearch at the *same time*. Increasing this can improve throughput.    | 1            |
-| `batchCommitTickerDuration` | An optional setting to control how often checkpoints are committed back to Couchbase. If set, checkpoints happen on this interval. If not set, checkpoints happen whenever a batch is successfully sent based on `batchTickerDuration`. | nil (commits with batch ticker) |
+> **HTTP `401 Unauthorized`:** Both paths call `panicOnUnauthorized(r)`, logging and panicking immediately without
+> retrying.
 
-The Bulk Processor will send a batch whenever *any* of these limits are reached (size, byte size, or time).
+## Background Loops, Locking & Clean Shutdown
 
-## How the Connector Uses the Bulk Processor
+* **`StartCommitLoop()`** *(used by the connector whenever `BatchCommitTickerDuration > 0`)*: Selects on `stopCh` and
+  `batchCommitTicker.C` (`FlushPendingCommit()`). While running (`commitLoopRunning`), `commitAfterAck` only sets
+  `hasUncommittedAcks = true` so checkpoint KV writes never stall the ES bulk hot path.
+* **`StartBulk()`** *(exported compatibility helper for direct `AddActions` callers)*: Lazily creates `batchTicker`
+  under `flushLock` (returning immediately if `stopCh` is already closed) and stops it via `defer` on exit.
+* **`SetForceCommit(bool)`**: Forces `commitAfterAck` and `CheckAndCommit` to commit immediately regardless of
+  `batchCommitTicker` (used during `BeforeStreamStop`).
+* **Panic-safe locking:** `addActionsUnderLock`, `flushPendingUnderLock`, and `appendAndFlushIfNeeded` all use
+  `defer b.flushLock.Unlock()` so panics in `flushLocked()` or `prepareActionLocked()` never deadlock `Close()`.
+* **Idempotent `Close()`:** Uses `sync.Once` (`closeOnce`) to close `stopCh` and stop `batchTicker` /
+  `batchCommitTicker` safely across repeated calls, calls `drainNoPanic()` to finish any in-flight pipelined slots
+  without double-panicking, and then performs a final `flushMessages()`.
 
-As we saw in [Chapter 3: Connector](03_connector_.md), the Connector's `listener` function receives [Couchbase Event](01_couchbase_event_.md)s, passes them to the [Mapper](05_mapper_.md), gets back [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s, and then hands these actions to the Bulk Processor.
-
-Here's the relevant snippet from the `listener` (simplified from `connector.go`):
-
-```go
-// Simplified snippet from connector.go listener function
-func (c *connector) listener(ctx *models.ListenerContext) {
-	// ... (code to create couchbaseEvent from ctx.Event) ...
-
-	// Use the configured mapper to get ES actions
-	esActions := c.mapper(couchbaseEvent)
-
-	if len(esActions) == 0 {
-		ctx.Ack() // No actions? Acknowledge immediately.
-		return
-	}
-
-	// --- Pass actions to the Bulk Processor ---
-	// Add the generated actions to the Bulk Processor's queue
-	// 'true' at the end indicates this is the last chunk for this event
-	c.bulk.AddActions(ctx, couchbaseEvent.EventTime, esActions, couchbaseEvent.CollectionName, true)
-
-	// ctx.Ack() is NOT called here. The Bulk Processor will call it
-	// after the batch containing these actions is sent successfully.
-}
-```
-
-When `c.bulk.AddActions(...)` is called:
-
-1.  The Bulk Processor receives the slice of `esActions`.
-2.  It adds each action to its internal batch queue.
-3.  It calculates the Elasticsearch index name for each action based on the Couchbase Collection name and the `collectionIndexMapping` from the [Config](04_config_.md) (if not already specified by the [Mapper](05_mapper_.md)).
-4.  It formats each action into the newline-delimited JSON needed for the Bulk API.
-5.  It checks if adding these actions triggered any of the batch limits (`batchSizeLimit`, `batchByteSizeLimit`).
-6.  If a limit is reached *or* if the `batchTickerDuration` timer expires, it triggers a batch send (`bulkRequest`).
-
-Notice the comment: `ctx.Ack()` is *not* called immediately in the listener. This is crucial for reliable replication. The Bulk Processor handles the acknowledgment only *after* Elasticsearch confirms it has processed the batch containing those actions. This ensures that if the application stops unexpectedly after receiving an event but before sending it to Elasticsearch, that event will be replayed from Couchbase upon restart.
-
-## Inside the Bulk Processor
-
-Let's peek at the structure of the `Bulk` processor (`elasticsearch/bulk/bulk.go`).
-
-```go
-// Simplified snippet from elasticsearch/bulk/bulk.go
-type Bulk struct {
-	// Configuration settings
-	config                 *config.Config
-	collectionIndexMapping map[string]string // From config
-	batchSizeLimit         int               // From config
-	batchByteSizeLimit     int               // From config
-	batchTickerDuration    time.Duration     // From config
-	concurrentRequest      int               // From config
-
-	// Internal state for batching
-	batch     []BatchItem // The current batch of items
-	batchSize int         // Current number of actions in batch
-	batchByteSize int     // Current byte size of batch
-	batchKeys map[string]int // Helper to track items for updates/deletes
-
-	// Timers
-	batchTicker         *time.Ticker // Timer for batchTickerDuration
-	batchCommitTicker *time.Ticker // Optional timer for checkpoints
-
-	// Communication channels/clients
-	actionCh chan document.ESActionDocument // Channel where actions arrive (used differently in simplified flow above)
-	esClient *elasticsearch.Client // The Elasticsearch client
-	dcpCheckpointCommit func() // Function provided by go-dcp to commit checkpoints
-
-	// Sync & State
-	flushLock sync.Mutex // Protects batch manipulation
-	isDcpRebalancing bool // State during Couchbase rebalancing
-	// ... other fields for metrics, response handling, etc.
-}
-
-// BatchItem holds an action and its formatted bytes
-type BatchItem struct {
-	Action *document.ESActionDocument
-	Bytes  []byte // The action formatted for ES Bulk API
-}
-```
-
-Key fields here:
-
-*   Configuration settings are stored.
-*   `batch`, `batchSize`, `batchByteSize` track the current batch being built.
-*   `batchTicker` and `batchCommitTicker` drive the time-based triggers.
-*   `esClient` is used to actually send the request.
-*   `dcpCheckpointCommit` is the function called to signal successful processing back to Couchbase.
-*   `flushLock` is essential to prevent multiple Go routines (potentially triggered by the ticker and size limits happening close together) from trying to modify the batch at the same time.
-
-When `AddActions` is called, it adds the incoming actions to the `batch` slice, updates `batchSize` and `batchByteSize`, and then checks if the limits are met, potentially calling `flushMessages()`.
-
-The `flushMessages()` function (simplified):
-
-```go
-// Simplified snippet from elasticsearch/bulk/bulk.go
-func (b *Bulk) flushMessages() {
-	b.flushLock.Lock() // Acquire lock before accessing batch state
-	defer b.flushLock.Unlock()
-
-	if b.isDcpRebalancing {
-		// Don't send batches during rebalancing
-		return
-	}
-
-	if len(b.batch) > 0 {
-		// --- Step 1: Prepare and send the bulk request ---
-		err := b.bulkRequest() // Formats batch, sends via esClient
-
-		// --- Step 2: Handle response (success/failure) ---
-		// If err, or response contains errors, logs/handles via SinkResponseHandler
-		// Also updates success/error metrics
-
-		// --- Step 3: Reset batch state ---
-		// Clear the batch slices, reset sizes
-		b.batch = b.batch[:0]
-		b.batchKeys = make(map[string]int, b.batchSizeLimit) // Reset map too
-		b.batchIndex = 0
-		b.batchSize = 0
-		b.batchByteSize = 0
-
-		// --- Step 4: Reset the time ticker ---
-		// Start the timer again for the *next* batch
-		b.batchTicker.Reset(b.batchTickerDuration)
-
-		// --- Step 5: Checkpoint ---
-		b.CheckAndCommit() // May call dcpCheckpointCommit()
-	}
-	// If batch is empty, do nothing
-}
-```
-
-The `bulkRequest()` method (simplified, uses `errgroup` for concurrency):
-
-```go
-// Simplified snippet from elasticsearch/bulk/bulk.go
-func (b *Bulk) bulkRequest() error {
-	// Group batch items into chunks based on concurrentRequest setting
-	chunks := helpers.ChunkSlice(b.batch, b.concurrentRequest)
-
-	// Use errgroup to send chunks concurrently
-	eg, _ := errgroup.WithContext(context.Background())
-
-	for i, chunk := range chunks {
-		if len(chunk) > 0 {
-			// Launch a goroutine for each chunk
-			eg.Go(b.requestFunc(i, chunk)) // requestFunc formats & sends a single chunk
-		}
-	}
-
-	// Wait for all concurrent requests to complete
-	err := eg.Wait()
-
-	// Process responses and finalize actions (metrics, sink handler)
-	// ... (calls finalizeProcess for each action in the original batch) ...
-
-	return err // Return combined error if any occurred
-}
-```
-
-This shows that `bulkRequest` handles sending parts of the batch concurrently using `requestFunc` and `errgroup`, improving throughput to Elasticsearch. The `finalizeProcess` method (called after waiting for all requests) is responsible for updating metrics and calling the [Sink Response Handler](08_sink_response_handler_.md) for each individual action based on the Elasticsearch response for that batch.
-
-Finally, the `CheckAndCommit()` method handles checkpointing:
-
-```go
-// Simplified snippet from elasticsearch/bulk/bulk.go
-func (b *Bulk) CheckAndCommit() {
-	// If batchCommitTickerDuration is set, commit only when that ticker fires
-	if b.batchCommitTicker != nil {
-		select {
-		case <-b.batchCommitTicker.C:
-			b.dcpCheckpointCommit() // Call the go-dcp commit function
-		default:
-			// Ticker hasn't fired, do nothing
-			return
-		}
-	} else {
-		// If batchCommitTickerDuration is NOT set, commit on every flush
-		b.dcpCheckpointCommit() // Call the go-dcp commit function
-	}
-}
-```
-
-This function shows how the Bulk Processor interacts with `go-dcp` via the `dcpCheckpointCommit` function provided by the [Connector](03_connector_.md) to commit checkpoints, saving the progress back to Couchbase.
-
-## Data Flow with the Bulk Processor
-
-Let's refine our sequence diagram to show the Bulk Processor receiving actions, sending the batch, and then signaling the checkpoint.
+## Sequence Diagram
 
 ```mermaid
 sequenceDiagram
-    participant Couchbase as Couchbase Database
-    participant GoDCPLib as go-dcp Library
-    participant ConnectorListener as Connector Listener
-    participant Mapper as Mapper
-    participant BulkProcessor as Bulk Processor
-    participant Elasticsearch as Elasticsearch
+    participant GoDCP as go-dcp Consumer
+    participant Bulk as Bulk Processor
+    participant Handler as SinkResponseHandler
+    participant ES as Elasticsearch Cluster(s)
 
-    Couchbase->>GoDCPLib: Raw DCP Event
-    GoDCPLib->>ConnectorListener: Call listener() with raw event
-    ConnectorListener->>ConnectorListener: Create structured Couchbase Event
-    ConnectorListener->>Mapper: Pass Couchbase Event
-    Mapper-->>ConnectorListener: Return Elasticsearch Action Document(s)
-    ConnectorListener->>BulkProcessor: Add Action(s) to batch
-    Note over BulkProcessor: Batching actions...
-    alt Batch limits reached or time expires
-        BulkProcessor->>Elasticsearch: Send Bulk API Request (multiple actions)
-        Elasticsearch-->>BulkProcessor: Response (Success/Failure per action)
-        BulkProcessor->>GoDCPLib: Call Commit for processed events
-        GoDCPLib->>Couchbase: Save checkpoint
+    GoDCP->>Bulk: ProcessBatch
+    Note over Bulk: Acquire batchSlot (when concurrentRequest > 1), deduplicate & encode NDJSON
+    Note over Bulk: Wait if inFlight >= concurrentRequest or activeKeys conflict
+    Bulk->>Handler: OnBeforeBulk(BatchItems)
+    Note over Handler: Optional BatchItem.MarkSkipped()
+    par Per-cluster partitions (errgroup when multi-cluster)
+        Bulk->>ES: Full Bulk API request (up to batchSizeLimit / batchByteSizeLimit)
+        ES-->>Bulk: HTTP response (per-item statuses)
+        opt retry.enabled & retryable items remain
+            Note over Bulk: Exponential backoff + full jitter
+            Bulk->>ES: Re-submit retryable subset
+            ES-->>Bulk: HTTP response
+        end
+        Bulk->>Handler: OnSuccess / OnError (once per item)
+    end
+    alt Error & no SinkResponseHandler (or HTTP 401)
+        Note over Bulk: Halt FIFO acks; panic (sync) or record fatalErr & panic on next batch/Drain
+    else Success or SinkResponseHandler set
+        Bulk->>Handler: OnAfterBulk(BatchItems)
+        Note over Bulk: Recycle slot, release activeKeys, drain ready pendingAcks in FIFO order
+        Bulk->>GoDCP: batch.Ack()
+        Bulk->>GoDCP: batch.Commit() (immediate, forceCommit, or commit ticker)
     end
 ```
 
-This diagram clearly illustrates how the Bulk Processor receives individual actions from the Connector's listener, groups them, and then sends a single request representing the entire batch to Elasticsearch. Only *after* Elasticsearch responds does the Bulk Processor interact with `go-dcp` to commit the checkpoint, linking successful writes in Elasticsearch to progress acknowledged in Couchbase.
+## Metrics (`metric/collector.go`, `elasticsearch/bulk/metrics.go`)
+
+`Bulk.SnapshotMetrics()` copies `Bulk.Metric` (guarded by `LockMetrics()` / `UnlockMetrics()`) and reads lock-free
+atomic histograms and counters so `metric.Collector.Collect()` emits without holding the metrics lock across channel
+sends. `Describe()` explicitly registers every descriptor up front (safe with `prometheus.NewPedanticRegistry()`):
+
+* `cbgo_elasticsearch_connector_latency_ms_current` (Gauge) — `ProcessLatencyMs` (latest end-to-end latency from non-zero `EventTime` to ES bulk completion, clamped `>= 0`)
+* `cbgo_elasticsearch_connector_latency_seconds` (Histogram) — lock-free end-to-end connector latency histogram (`1ms`–`60s`)
+* `cbgo_elasticsearch_connector_bulk_request_process_latency_ms_current` (Gauge) — `BulkRequestProcessLatencyMs`
+* `cbgo_elasticsearch_connector_bulk_request_duration_seconds` (Histogram) — lock-free bulk flush duration histogram (`1ms`–`60s`)
+* `cbgo_elasticsearch_connector_bulk_request_size_current` (Gauge) — `BulkRequestSize` (non-skipped actions sent)
+* `cbgo_elasticsearch_connector_bulk_request_byte_size_current` (Gauge) — `BulkRequestByteSize` (non-skipped NDJSON bytes sent)
+* `cbgo_elasticsearch_connector_bulk_request_total` (Counter, labels `cluster`, `result`) — completed bulk partition requests (`default` or named cluster key; `success` / `error`)
+* `cbgo_elasticsearch_connector_bulk_retry_total` (Counter, label `reason`) — scheduled retry attempts (`transport`, `status`, `item_status`)
+* `cbgo_elasticsearch_connector_bulk_in_flight_current` (Gauge) — current Elasticsearch bulk flushes in flight
+* `cbgo_elasticsearch_connector_action_total_current` (Counter, labels `action_type`, `result`, `index_name`) —
+  `Index`, `DocUpdate`, and `ScriptUpdate` increment `action_type="index"`; `Delete` increments `action_type="delete"`.
+* `cbgo_elasticsearch_connector_action_skipped_total` (Counter) — actions skipped via `BatchItem.MarkSkipped()` in `OnBeforeBulk`
 
 ## Summary
 
-In this chapter, we learned about the **Bulk Processor**, a key component for efficient data replication. Its role is to collect [Elasticsearch Action Document](02_elasticsearch_action_document_.md)s generated by the [Mapper](05_mapper.md), batch them according to size and time limits defined in the [Config](04_config.md), format them for Elasticsearch's Bulk API, and send them as single requests. This significantly reduces overhead compared to sending individual actions.
-
-We saw that the Bulk Processor is configured via the `elasticsearch` section of the [Config](04_config.md) and how the [Connector](03_connector.md) passes actions to it. We also got a glimpse inside the Bulk Processor, understanding its internal state, how it uses timers and limits to trigger batch sends, and how it interacts with the underlying `go-dcp` library to manage reliable checkpointing *after* Elasticsearch processing.
-
-Now that we understand how actions are batched and the Bulk Processor's role, let's look at the component it uses to communicate directly with Elasticsearch: the **Elasticsearch Client**.
+The Bulk Processor turns micro-batched `ESActionDocument`s into deduplicated, per-cluster NDJSON bulk requests with
+optional selective retries, panic-safe locking, Prometheus metrics, and true at-least-once checkpoint ordering.
 
 [Next Chapter: Elasticsearch Client](07_elasticsearch_client_.md)
