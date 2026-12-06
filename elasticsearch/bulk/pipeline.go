@@ -48,27 +48,27 @@ func (s *batchSlot) shouldFlush(sizeLimit, byteLimit int) bool {
 		(byteLimit > 0 && s.batchBytes >= byteLimit)
 }
 
-func (s *batchSlot) reset(sizeLimit int, detachActions bool) {
+func (s *batchSlot) reset(sizeLimit int, detach bool) {
 	maxCap := maxRetainedSliceCap(sizeLimit)
-	if cap(s.batch) > maxCap {
+	if detach || cap(s.batch) > maxCap {
 		s.batch = make([]*dcpElasticsearch.BatchItem, 0, max(sizeLimit, 0))
 	} else {
 		clear(s.batch)
 		s.batch = s.batch[:0]
 	}
-	if cap(s.batchItems) > maxCap {
+	if detach || cap(s.batchItems) > maxCap {
 		s.batchItems = make([]dcpElasticsearch.BatchItem, 0, max(sizeLimit, 0))
 	} else {
 		clear(s.batchItems)
 		s.batchItems = s.batchItems[:0]
 	}
-	if detachActions || cap(s.actions) > maxCap {
+	if detach || cap(s.actions) > maxCap {
 		s.actions = make([]document.ESActionDocument, 0, max(sizeLimit, 0))
 	} else {
 		clear(s.actions)
 		s.actions = s.actions[:0]
 	}
-	if cap(s.ndjsonArena) > maxRetainedArenaCap {
+	if detach || cap(s.ndjsonArena) > maxRetainedArenaCap {
 		s.ndjsonArena = nil
 	} else {
 		s.ndjsonArena = s.ndjsonArena[:0]
@@ -111,8 +111,10 @@ type bulkPipeline struct {
 	peakActiveKeys int
 	maxInFlight    int
 	inFlight       int
+	inMapping      int
 	mu             sync.Mutex
 	acking         bool
+	canceled       bool
 }
 
 func newBulkPipeline(maxInFlight int) *bulkPipeline {
@@ -159,22 +161,59 @@ func (p *bulkPipeline) clearPendingLocked() {
 	}
 }
 
-func (p *bulkPipeline) acquireSlot(initialCap int) *batchSlot {
+func (p *bulkPipeline) wake() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *bulkPipeline) beginMapping(b *Bulk) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b.isClosed() || p.canceled {
+		return false
+	}
+	if p.fatalErr != nil && b.isStopping() {
+		return false
+	}
+	p.inMapping++
+	return true
+}
+
+func (p *bulkPipeline) endMapping() {
+	p.mu.Lock()
+	p.inMapping--
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *bulkPipeline) acquireSlot(b *Bulk, initialCap int) (*batchSlot, bool) {
 	p.mu.Lock()
 	if p.fatalErr != nil {
+		if b != nil && (b.isStopping() || b.isClosed()) {
+			p.mu.Unlock()
+			return nil, false
+		}
 		err := p.waitAndTakeFatalLocked()
 		p.mu.Unlock()
 		panic(err)
+	}
+	if p.canceled || (b != nil && b.isClosed()) {
+		p.mu.Unlock()
+		return nil, false
 	}
 	if n := len(p.freeSlots); n > 0 {
 		slot := p.freeSlots[n-1]
 		p.freeSlots[n-1] = nil
 		p.freeSlots = p.freeSlots[:n-1]
 		p.mu.Unlock()
-		return slot
+		return slot, true
 	}
 	p.mu.Unlock()
-	return newBatchSlot(initialCap)
+	return newBatchSlot(initialCap), true
 }
 
 func (p *bulkPipeline) recycleSlot(slot *batchSlot, sizeLimit int) {
@@ -189,9 +228,10 @@ func (p *bulkPipeline) recycleSlot(slot *batchSlot, sizeLimit int) {
 	p.mu.Unlock()
 }
 
-func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func()) {
+func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func(), releaseMapping bool) bool {
 	p.mu.Lock()
-	for p.fatalErr == nil && (p.inFlight >= p.maxInFlight || p.hasKeyConflictLocked(slot.batchKeys)) {
+	for p.fatalErr == nil && !p.canceled && !b.isClosed() &&
+		(p.inFlight >= p.maxInFlight || p.hasKeyConflictLocked(slot.batchKeys)) {
 		p.cond.Wait()
 	}
 	if p.fatalErr != nil {
@@ -199,9 +239,29 @@ func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func()) 
 		if len(p.freeSlots) <= p.maxInFlight {
 			p.freeSlots = append(p.freeSlots, slot)
 		}
+		if releaseMapping {
+			p.inMapping--
+			p.cond.Broadcast()
+		}
+		if b.isStopping() || b.isClosed() {
+			p.mu.Unlock()
+			return false
+		}
 		err := p.waitAndTakeFatalLocked()
 		p.mu.Unlock()
 		panic(err)
+	}
+	if p.canceled || b.isClosed() {
+		slot.reset(b.batchSizeLimit, false)
+		if len(p.freeSlots) <= p.maxInFlight {
+			p.freeSlots = append(p.freeSlots, slot)
+		}
+		if releaseMapping {
+			p.inMapping--
+			p.cond.Broadcast()
+		}
+		p.mu.Unlock()
+		return false
 	}
 
 	for k := range slot.batchKeys {
@@ -213,17 +273,33 @@ func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func()) 
 	entry := &pendingAckEntry{ackFn: ackFn, commitFn: commitFn}
 	p.pendingAcks = append(p.pendingAcks, entry)
 	p.inFlight++
+	if releaseMapping {
+		p.inMapping--
+	}
 	p.mu.Unlock()
 
 	go p.runSlot(b, slot, entry)
+	return true
 }
 
-func (p *bulkPipeline) submitSkipped(b *Bulk, ackFn, commitFn func()) {
+func (p *bulkPipeline) submitSkipped(b *Bulk, ackFn, commitFn func(), releaseMapping bool) bool {
 	p.mu.Lock()
+	if releaseMapping {
+		p.inMapping--
+		p.cond.Broadcast()
+	}
 	if p.fatalErr != nil {
+		if b.isStopping() || b.isClosed() {
+			p.mu.Unlock()
+			return false
+		}
 		err := p.waitAndTakeFatalLocked()
 		p.mu.Unlock()
 		panic(err)
+	}
+	if p.canceled || b.isClosed() {
+		p.mu.Unlock()
+		return false
 	}
 	p.pendingAcks = append(p.pendingAcks, &pendingAckEntry{
 		ackFn:    ackFn,
@@ -232,15 +308,20 @@ func (p *bulkPipeline) submitSkipped(b *Bulk, ackFn, commitFn func()) {
 	})
 	p.drainReadyAcksLocked(b)
 	if p.fatalErr != nil {
+		if b.isStopping() || b.isClosed() {
+			p.mu.Unlock()
+			return false
+		}
 		err := p.waitAndTakeFatalLocked()
 		p.mu.Unlock()
 		panic(err)
 	}
 	p.mu.Unlock()
+	return true
 }
 
 func (p *bulkPipeline) runSlot(b *Bulk, slot *batchSlot, entry *pendingAckEntry) {
-	slotPanic := b.executeSlotSafe(slot)
+	slotPanic, canceled := b.executeSlotSafe(slot)
 
 	p.mu.Lock()
 	for k := range slot.batchKeys {
@@ -265,6 +346,13 @@ func (p *bulkPipeline) runSlot(b *Bulk, slot *batchSlot, entry *pendingAckEntry)
 		if p.fatalErr == nil {
 			p.fatalErr = slotPanic
 		}
+		p.cond.Broadcast()
+		p.mu.Unlock()
+		return
+	}
+	if canceled {
+		entry.failed = true
+		p.canceled = true
 		p.cond.Broadcast()
 		p.mu.Unlock()
 		return
@@ -300,7 +388,7 @@ func (p *bulkPipeline) drainReadyAcksLocked(b *Bulk) {
 		p.acking = false
 		p.cond.Broadcast()
 	}()
-	for p.pendingLenLocked() > 0 && p.fatalErr == nil {
+	for p.pendingLenLocked() > 0 && p.fatalErr == nil && !p.canceled {
 		head := p.pendingAcks[p.pendingHead]
 		if !head.done || head.failed {
 			break
@@ -324,26 +412,63 @@ func (p *bulkPipeline) drain(repanic bool) any {
 	if p.fatalErr != nil {
 		p.clearPendingLocked()
 		err := p.fatalErr
-		p.fatalErr = nil
-		p.mu.Unlock()
 		if repanic {
+			p.fatalErr = nil
+			p.mu.Unlock()
 			panic(err)
 		}
+		// Keep p.fatalErr latched on non-panicking drain so rebalance hooks and
+		// connector.Start teardown cannot silently lose a fatal async error.
+		p.mu.Unlock()
 		return err
+	}
+	if p.canceled {
+		p.clearPendingLocked()
 	}
 	p.mu.Unlock()
 	return nil
 }
 
-func (p *bulkPipeline) waitIdleLocked() {
+func (p *bulkPipeline) takeFatal() any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.waitWorkersIdleLocked()
+	if p.fatalErr == nil {
+		return nil
+	}
+	p.clearPendingLocked()
+	err := p.fatalErr
+	p.fatalErr = nil
+	return err
+}
+
+func (p *bulkPipeline) hasFatal() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fatalErr != nil
+}
+
+func (p *bulkPipeline) wasCanceled() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canceled
+}
+
+func (p *bulkPipeline) waitWorkersIdleLocked() {
 	for p.inFlight > 0 || p.acking {
+		p.cond.Wait()
+	}
+}
+
+func (p *bulkPipeline) waitIdleLocked() {
+	for p.inFlight > 0 || p.acking || p.inMapping > 0 {
 		p.cond.Wait()
 	}
 }
 
 func (p *bulkPipeline) waitAndTakeFatalLocked() any {
 	seen := p.fatalErr
-	p.waitIdleLocked()
+	p.waitWorkersIdleLocked()
 	p.clearPendingLocked()
 	if p.fatalErr != nil {
 		err := p.fatalErr

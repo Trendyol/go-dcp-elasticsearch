@@ -1,11 +1,13 @@
 package bulk
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -26,20 +28,33 @@ func isRetryableStatus(status int, retryOn []int) bool {
 // and worth retrying (unexpected EOF, timeouts, connection/pool failures). It is
 // intentionally conservative: unknown errors are treated as non-retryable.
 func isRetryableTransportErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+
+	// Unwrap *url.Error first so permanent errors (e.g. context.Canceled, x509 errors)
+	// wrapped in *url.Error do not falsely satisfy net.Error.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return isRetryableTransportErr(urlErr.Err)
 	}
 
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return true
 	}
 
-	// fasthttp exposes these transient failures as plain sentinel errors rather
-	// than net.Error implementations.
+	// fasthttp exposes these transient failures as sentinel errors that do not
+	// implement net.Error (ErrTimeout implements only Timeout() bool).
 	if errors.Is(err, fasthttp.ErrConnectionClosed) ||
 		errors.Is(err, fasthttp.ErrNoFreeConns) ||
 		errors.Is(err, fasthttp.ErrDialTimeout) ||
-		errors.Is(err, fasthttp.ErrTLSHandshakeTimeout) {
+		errors.Is(err, fasthttp.ErrTLSHandshakeTimeout) ||
+		errors.Is(err, fasthttp.ErrTimeout) {
+		return true
+	}
+
+	var timeoutErr interface{ Timeout() bool }
+	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
 		return true
 	}
 

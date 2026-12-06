@@ -97,7 +97,7 @@ func TestClientRetryShadowing(t *testing.T) {
 
 func TestNewFastHTTPClient_MaxIdemponentCallAttempts(t *testing.T) {
 	t.Run("zero defaults to one", func(t *testing.T) {
-		fc, err := newFastHTTPClient(Config{}, defaultMaxResponseBodySize, newConnTracker())
+		fc, err := newFastHTTPClient(context.Background(), Config{}, defaultMaxResponseBodySize, newConnTracker(), nil)
 		if err != nil {
 			t.Fatalf("newFastHTTPClient: %v", err)
 		}
@@ -107,7 +107,7 @@ func TestNewFastHTTPClient_MaxIdemponentCallAttempts(t *testing.T) {
 	})
 
 	t.Run("explicit value", func(t *testing.T) {
-		fc, err := newFastHTTPClient(Config{MaxIdemponentCallAttempts: 3}, defaultMaxResponseBodySize, newConnTracker())
+		fc, err := newFastHTTPClient(context.Background(), Config{MaxIdemponentCallAttempts: 3}, defaultMaxResponseBodySize, newConnTracker(), nil)
 		if err != nil {
 			t.Fatalf("newFastHTTPClient: %v", err)
 		}

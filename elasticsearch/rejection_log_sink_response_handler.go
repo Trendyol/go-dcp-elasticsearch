@@ -11,17 +11,19 @@ import (
 
 	"github.com/Trendyol/go-dcp-elasticsearch/config"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
-	dcpConfig "github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/logger"
 	jsoniter "github.com/json-iterator/go"
 )
 
 const (
-	defaultRejectionLogIndex    = "cbes-rejects"
-	defaultRejectionLogTimeout  = 30 * time.Second
-	maxRejectionLogErrorBytes   = 64 * 1024
-	maxRejectionLogSourceBytes  = 1024 * 1024
-	rejectionTruncatedIndicator = "...(truncated)"
+	defaultRejectionLogIndex         = "cbes-rejects"
+	defaultRejectionLogTimeout       = 30 * time.Second
+	maxRejectionLogErrorBytes        = 64 * 1024
+	maxRejectionLogSourceBytes       = 1024 * 1024
+	maxRejectionLogRespPreviewBytes  = 2048
+	rejectionLogMax429Retries        = 3
+	rejectionLog429InitialRetryDelay = 200 * time.Millisecond
+	rejectionTruncatedIndicator      = "...(truncated)"
 )
 
 // RejectionLogSinkResponseHandler persists rejected bulk actions into an
@@ -77,7 +79,7 @@ func (crh *RejectionLogSinkResponseHandler) OnInit(ctx *SinkResponseHandlerInitC
 				strings.Contains(resp.String(), "resource_already_exists_exception") {
 				return
 			}
-			statusErr := fmt.Errorf("rejection log index create failed: %s", resp.String())
+			statusErr := fmt.Errorf("rejection log index create failed: %s", formatRejectionLogResponse(resp))
 			logger.Log.Error("error while rejection log index create request", "error", statusErr)
 			panic(statusErr)
 		}
@@ -98,7 +100,7 @@ func (crh *RejectionLogSinkResponseHandler) checkNotIndicesExists() bool {
 		panic(nilErr)
 	}
 	if resp.Body != nil {
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return true
@@ -106,7 +108,7 @@ func (crh *RejectionLogSinkResponseHandler) checkNotIndicesExists() bool {
 	if !resp.IsError() {
 		return false
 	}
-	statusErr := fmt.Errorf("rejection log index exist request failed: %s", resp.String())
+	statusErr := fmt.Errorf("rejection log index exist request failed: %s", formatRejectionLogResponse(resp))
 	logger.Log.Error("error while rejection log index exist request", "error", statusErr)
 	panic(statusErr)
 }
@@ -127,7 +129,7 @@ func (crh *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerCont
 
 	errMsg := ""
 	if ctx.Err != nil {
-		errMsg = truncateString(dcpConfig.SanitizeURLCredentials(ctx.Err.Error()), maxRejectionLogErrorBytes)
+		errMsg = truncateString(config.SanitizeURLCredentialsInText(ctx.Err.Error()), maxRejectionLogErrorBytes)
 	}
 
 	rejectionLog := RejectionLog{
@@ -147,15 +149,14 @@ func (crh *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerCont
 		panic(err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(context.Background(), defaultRejectionLogTimeout)
+	parentCtx := ctx.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(parentCtx, defaultRejectionLogTimeout)
 	defer cancel()
-	resp, err := crh.ElasticsearchClient.Index(
-		reqCtx,
-		crh.Index,
-		"",
-		bytes.NewReader(rejectionLogBytes),
-		"false",
-	)
+
+	resp, err := crh.indexRejectionWithRetry(reqCtx, rejectionLogBytes)
 	if err != nil {
 		logger.Log.Error("error while rejection log write", "error", err)
 		panic(err)
@@ -164,10 +165,36 @@ func (crh *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerCont
 		defer resp.Body.Close()
 	}
 	if resp == nil || resp.IsError() {
-		statusErr := fmt.Errorf("rejection log write failed: %s", resp.String())
+		statusErr := fmt.Errorf("rejection log write failed: %s", formatRejectionLogResponse(resp))
 		logger.Log.Error("error while rejection log write", "error", statusErr)
 		panic(statusErr)
 	}
+}
+
+func (crh *RejectionLogSinkResponseHandler) indexRejectionWithRetry(reqCtx context.Context, payload []byte) (*client.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := crh.ElasticsearchClient.Index(reqCtx, crh.Index, "", bytes.NewReader(payload), "false")
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil || resp.StatusCode != http.StatusTooManyRequests || attempt >= rejectionLogMax429Retries {
+			return resp, nil
+		}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		timer := time.NewTimer(rejectionLog429InitialRetryDelay << attempt)
+		select {
+		case <-reqCtx.Done():
+			timer.Stop()
+			return nil, reqCtx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func formatRejectionLogResponse(resp *client.Response) string {
+	return truncateString(resp.String(), maxRejectionLogRespPreviewBytes)
 }
 
 func (crh *RejectionLogSinkResponseHandler) OnBeforeBulk(_ *SinkResponseHandlerBulkContext) {}

@@ -1,6 +1,7 @@
 package elasticsearch
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -316,6 +317,50 @@ func TestRejectionLogSinkResponseHandler_ErrorPanics(t *testing.T) {
 		}
 		if !strings.HasSuffix(stored.Source, rejectionTruncatedIndicator) {
 			t.Fatalf("expected oversized source truncated, got len=%d", len(stored.Source))
+		}
+
+		// Normal ES rejection prose containing '@' and '?' must NOT be wiped.
+		proseErr := `mapper_parsing_exception: failed to parse field [@timestamp] for 'alice@example.com'? auth_type=foo`
+		h.OnError(&SinkResponseHandlerContext{
+			Action: &document.ESActionDocument{IndexName: "idx", ID: []byte("2"), Type: document.Index},
+			Err:    errors.New(proseErr),
+		})
+		if stored.Error != proseErr {
+			t.Fatalf("rejection log corrupted normal prose:\ngot:  %q\nwant: %q", stored.Error, proseErr)
+		}
+
+		// Canceled ctx.Context aborts OnError immediately without waiting 30s.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		assertPanics(t, func() {
+			h.OnError(&SinkResponseHandlerContext{
+				Context: cancelCtx,
+				Action:  &document.ESActionDocument{IndexName: "idx", ID: []byte("3"), Type: document.Index},
+				Err:     errors.New("err"),
+			})
+		})
+	})
+
+	t.Run("index_write_retries_429", func(t *testing.T) {
+		var postCalls int
+		c := newMockESClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodHead {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}}, nil
+			}
+			postCalls++
+			if postCalls == 1 {
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(`{"error":"busy"}`)), Header: http.Header{}}, nil
+			}
+			return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
+		})
+		h := NewRejectionLogSinkResponseHandler()
+		h.OnInit(&SinkResponseHandlerInitContext{Config: &config.Config{}, ElasticsearchClient: c})
+		h.OnError(&SinkResponseHandlerContext{
+			Action: &document.ESActionDocument{IndexName: "idx", ID: []byte("1"), Type: document.Index},
+			Err:    errors.New("bad"),
+		})
+		if postCalls != 2 {
+			t.Fatalf("expected 429 retry to succeed on 2nd attempt, got %d calls", postCalls)
 		}
 	})
 }

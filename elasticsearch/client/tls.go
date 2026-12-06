@@ -1,8 +1,10 @@
 package client
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 
@@ -27,9 +29,9 @@ func buildTLSConfig(cfg *config.TLS) (*tls.Config, error) {
 	}
 
 	if len(cfg.CaCert) > 0 {
-		caPool := x509.NewCertPool()
-		if !caPool.AppendCertsFromPEM(cfg.CaCert) {
-			return nil, errors.New("failed to append CA cert")
+		caPool, err := parseCACertPool(cfg.CaCert)
+		if err != nil {
+			return nil, err
 		}
 		tlsConfig.RootCAs = caPool
 	}
@@ -43,6 +45,33 @@ func buildTLSConfig(cfg *config.TLS) (*tls.Config, error) {
 	}
 
 	return tlsConfig, nil
+}
+
+func parseCACertPool(pemBytes []byte) (*x509.CertPool, error) {
+	caPool := x509.NewCertPool()
+	rest := bytes.TrimSpace(pemBytes)
+	count := 0
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return nil, errors.New("failed to append CA cert: invalid PEM data")
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, fmt.Errorf("failed to append CA cert: unexpected PEM block %q", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to append CA cert: %w", err)
+		}
+		caPool.AddCert(cert)
+		count++
+		rest = bytes.TrimSpace(rest)
+	}
+	if count == 0 {
+		return nil, errors.New("failed to append CA cert")
+	}
+	return caPool, nil
 }
 
 func isZeroTLS(cfg *config.TLS) bool {

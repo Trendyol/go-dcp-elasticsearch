@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,8 @@ const (
 	bulkFilterPathQuery        = "filter_path=errors,items.*.status,items.*.error,items.*._id,items.*._index"
 )
 
+var errResponseTooLarge = errors.New("elasticsearch client: response body exceeds maximum size")
+
 var bodyBufPool = sync.Pool{
 	New: func() any {
 		return new(bytes.Buffer)
@@ -70,6 +73,17 @@ type Config struct {
 	CompressRequestBody       bool
 	DiscoverNodesOnStart      bool
 	DisableRetry              bool
+}
+
+// MarshalJSON serializes Config with embedded URL credentials redacted
+// (Password, Transport, and TLS key material are tagged json:"-").
+func (cfg Config) MarshalJSON() ([]byte, error) {
+	type configJSON Config
+	cp := cfg
+	if len(cp.Addresses) > 0 {
+		cp.Addresses = config.SanitizeURLs(cp.Addresses)
+	}
+	return json.Marshal(configJSON(cp))
 }
 
 // String formats Config with credentials and TLS key material redacted.
@@ -174,7 +188,9 @@ func (r *Response) String() string {
 	return fmt.Sprintf("[%s] %s", r.Status(), string(bodyBytes))
 }
 
-func formatResponsePreview(r *Response) string {
+// Preview formats the status line and up to maxBytes of the response body
+// (truncated cleanly on a UTF-8 rune boundary) so error logs and panics stay bounded.
+func (r *Response) Preview(maxBytes int) string {
 	if r == nil {
 		return nilResponseText
 	}
@@ -185,10 +201,18 @@ func formatResponsePreview(r *Response) string {
 	if len(bodyBytes) == 0 {
 		return fmt.Sprintf("[%s]", r.Status())
 	}
-	if len(bodyBytes) > maxErrorBodyPreview {
-		return fmt.Sprintf("[%s] %s...(truncated, %d bytes)", r.Status(), string(bodyBytes[:maxErrorBodyPreview]), len(bodyBytes))
+	if maxBytes > 0 && len(bodyBytes) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && (bodyBytes[cut]&0xc0) == 0x80 {
+			cut--
+		}
+		return fmt.Sprintf("[%s] %s...(truncated, %d bytes)", r.Status(), string(bodyBytes[:cut]), len(bodyBytes))
 	}
 	return fmt.Sprintf("[%s] %s", r.Status(), string(bodyBytes))
+}
+
+func formatResponsePreview(r *Response) string {
+	return r.Preview(maxErrorBodyPreview)
 }
 
 type connTracker struct {
@@ -257,6 +281,8 @@ type Client struct {
 	fastClient          *fasthttp.Client
 	conns               *connTracker
 	pool                *nodePool
+	stopCtx             context.Context
+	stopCancel          context.CancelFunc
 	stopCh              chan struct{}
 	discoveryDone       chan struct{}
 	discoveryCancel     context.CancelFunc
@@ -265,6 +291,7 @@ type Client struct {
 	maxResponseBodySize int
 	compressRequestBody bool
 	disableRetry        bool
+	disableBulkRetry    bool
 	hasDiscoveryLoop    bool
 	closeOnce           sync.Once
 }
@@ -306,13 +333,18 @@ func NewElasticClientFromElasticsearch(es *config.Elasticsearch) (*Client, error
 		TLS:                       es.TLS,
 	}
 
-	// When the selective bulk retry layer is enabled, disable the client's own
-	// retry loop so all retry/backoff logic lives in one place.
-	if es.Retry != nil && es.Retry.Enabled {
-		cfg.DisableRetry = true
+	// When selective bulk retries are enabled, disable client-level retries only on
+	// bulk endpoints (Bulk/BulkWithContext/BulkSlices) so non-bulk callers sharing
+	// this Client (such as RejectionLogSinkResponseHandler or Mapper lookups) retain
+	// client retry and failover semantics.
+	c, err := NewClient(cfg)
+	if err != nil {
+		return nil, err
 	}
-
-	return NewClient(cfg)
+	if es.Retry != nil && es.Retry.Enabled {
+		c.disableBulkRetry = true
+	}
+	return c, nil
 }
 
 // NewClient constructs a Client from cfg.
@@ -326,11 +358,16 @@ func NewClient(cfg Config) (*Client, error) {
 
 	maxRespSize := defaultMaxResponseBodySize
 	if cfg.MaxResponseBodySize != nil {
-		if *cfg.MaxResponseBodySize <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: maxResponseBodySize must be positive (got %d)", *cfg.MaxResponseBodySize)
+		if *cfg.MaxResponseBodySize <= 0 || *cfg.MaxResponseBodySize == math.MaxInt {
+			return nil, fmt.Errorf(
+				"elasticsearch client: maxResponseBodySize must be between 1 and math.MaxInt-1 (got %d)",
+				*cfg.MaxResponseBodySize,
+			)
 		}
 		maxRespSize = *cfg.MaxResponseBodySize
 	}
+
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 
 	var (
 		fastClient *fasthttp.Client
@@ -338,8 +375,9 @@ func NewClient(cfg Config) (*Client, error) {
 	)
 	if cfg.Transport == nil {
 		tracker = newConnTracker()
-		fastClient, err = newFastHTTPClient(cfg, maxRespSize, tracker)
+		fastClient, err = newFastHTTPClient(stopCtx, cfg, maxRespSize, tracker, pool)
 		if err != nil {
+			stopCancel()
 			return nil, err
 		}
 	}
@@ -354,6 +392,8 @@ func NewClient(cfg Config) (*Client, error) {
 		fastClient:          fastClient,
 		conns:               tracker,
 		pool:                pool,
+		stopCtx:             stopCtx,
+		stopCancel:          stopCancel,
 		stopCh:              make(chan struct{}),
 		discoveryDone:       make(chan struct{}),
 		defaultAuth:         defaultAuth,
@@ -377,47 +417,49 @@ func NewClient(cfg Config) (*Client, error) {
 	return c, nil
 }
 
-func newFastHTTPClient(cfg Config, maxRespSize int, tracker *connTracker) (*fasthttp.Client, error) {
-	maxAttempts := cfg.MaxIdemponentCallAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 1
+func resolvePositiveDuration(name string, opt *time.Duration, def time.Duration) (time.Duration, error) {
+	if opt == nil {
+		return def, nil
 	}
-
-	dialTimeout := defaultDialTimeout
-	if cfg.DialTimeout != nil {
-		if *cfg.DialTimeout <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: dialTimeout must be positive (got %v)", *cfg.DialTimeout)
-		}
-		dialTimeout = *cfg.DialTimeout
+	if *opt <= 0 {
+		return 0, fmt.Errorf("elasticsearch client: %s must be positive (got %v)", name, *opt)
 	}
+	return *opt, nil
+}
 
-	readTimeout := defaultReadTimeout
-	if cfg.ReadTimeout != nil {
-		if *cfg.ReadTimeout <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: readTimeout must be positive (got %v)", *cfg.ReadTimeout)
-		}
-		readTimeout = *cfg.ReadTimeout
+func newFastHTTPClient(
+	stopCtx context.Context,
+	cfg Config,
+	maxRespSize int,
+	tracker *connTracker,
+	pool *nodePool,
+) (*fasthttp.Client, error) {
+	maxAttempts := max(cfg.MaxIdemponentCallAttempts, 1)
+
+	dialTimeout, err := resolvePositiveDuration("dialTimeout", cfg.DialTimeout, defaultDialTimeout)
+	if err != nil {
+		return nil, err
 	}
-
-	writeTimeout := defaultWriteTimeout
-	if cfg.WriteTimeout != nil {
-		if *cfg.WriteTimeout <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: writeTimeout must be positive (got %v)", *cfg.WriteTimeout)
-		}
-		writeTimeout = *cfg.WriteTimeout
+	readTimeout, err := resolvePositiveDuration("readTimeout", cfg.ReadTimeout, defaultReadTimeout)
+	if err != nil {
+		return nil, err
 	}
-
-	maxConnWait := defaultMaxConnWaitTimeout
-	if cfg.MaxConnWaitTimeout != nil {
-		if *cfg.MaxConnWaitTimeout <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: maxConnWaitTimeout must be positive (got %v)", *cfg.MaxConnWaitTimeout)
-		}
-		maxConnWait = *cfg.MaxConnWaitTimeout
+	writeTimeout, err := resolvePositiveDuration("writeTimeout", cfg.WriteTimeout, defaultWriteTimeout)
+	if err != nil {
+		return nil, err
+	}
+	maxConnWait, err := resolvePositiveDuration("maxConnWaitTimeout", cfg.MaxConnWaitTimeout, defaultMaxConnWaitTimeout)
+	if err != nil {
+		return nil, err
+	}
+	maxIdleConn, err := resolvePositiveDuration("maxIdleConnDuration", cfg.MaxIdleConnDuration, fasthttp.DefaultMaxIdleConnDuration)
+	if err != nil {
+		return nil, err
 	}
 
 	fc := &fasthttp.Client{
 		MaxConnsPerHost:           fasthttp.DefaultMaxConnsPerHost,
-		MaxIdleConnDuration:       fasthttp.DefaultMaxIdleConnDuration,
+		MaxIdleConnDuration:       maxIdleConn,
 		MaxIdemponentCallAttempts: maxAttempts,
 		ReadTimeout:               readTimeout,
 		WriteTimeout:              writeTimeout,
@@ -425,13 +467,7 @@ func newFastHTTPClient(cfg Config, maxRespSize int, tracker *connTracker) (*fast
 		MaxResponseBodySize:       maxRespSize,
 		DialDualStack:             true,
 		DisablePathNormalizing:    true,
-		Dial: func(addr string) (net.Conn, error) {
-			conn, err := fasthttp.DialDualStackTimeout(addr, dialTimeout)
-			if err != nil {
-				return nil, err
-			}
-			return tracker.track(conn)
-		},
+		DialTimeout:               makeDialTimeoutFunc(stopCtx, dialTimeout, tracker, pool),
 		ConfigureClient: func(hc *fasthttp.HostClient) error {
 			hc.SecureErrorLogMessage = true
 			return nil
@@ -444,12 +480,6 @@ func newFastHTTPClient(cfg Config, maxRespSize int, tracker *connTracker) (*fast
 		}
 		fc.MaxConnsPerHost = *cfg.MaxConnsPerHost
 	}
-	if cfg.MaxIdleConnDuration != nil {
-		if *cfg.MaxIdleConnDuration <= 0 {
-			return nil, fmt.Errorf("elasticsearch client: maxIdleConnDuration must be positive (got %v)", *cfg.MaxIdleConnDuration)
-		}
-		fc.MaxIdleConnDuration = *cfg.MaxIdleConnDuration
-	}
 	if !isZeroTLS(cfg.TLS) {
 		tlsConfig, err := buildTLSConfig(cfg.TLS)
 		if err != nil {
@@ -461,6 +491,31 @@ func newFastHTTPClient(cfg Config, maxRespSize int, tracker *connTracker) (*fast
 	return fc, nil
 }
 
+func makeDialTimeoutFunc(
+	stopCtx context.Context,
+	dialTimeout time.Duration,
+	tracker *connTracker,
+	pool *nodePool,
+) fasthttp.DialFuncWithTimeout {
+	return func(addr string, timeout time.Duration) (net.Conn, error) {
+		effective := dialTimeout
+		if timeout > 0 && timeout < effective {
+			effective = timeout
+		}
+		dialCtx, cancel := context.WithTimeout(stopCtx, effective)
+		defer cancel()
+		dialer := &net.Dialer{}
+		if pool != nil && !pool.isSeedHostPort(addr) {
+			dialer.Control = pool.discoveredDialControl
+		}
+		conn, err := dialer.DialContext(dialCtx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		return tracker.track(conn)
+	}
+}
+
 // Close stops background node discovery, interrupts active connections, and unblocks pending retries.
 // Safe to call repeatedly.
 func (c *Client) Close() {
@@ -470,6 +525,9 @@ func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		if c.discoveryCancel != nil {
 			c.discoveryCancel()
+		}
+		if c.stopCancel != nil {
+			c.stopCancel()
 		}
 		if c.stopCh != nil {
 			close(c.stopCh)
@@ -501,13 +559,30 @@ func (c *Client) Bulk(body io.Reader) (*Response, error) {
 
 // BulkWithContext submits an NDJSON payload to POST /_bulk with ctx.
 func (c *Client) BulkWithContext(ctx context.Context, body io.Reader) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, "/_bulk", bulkFilterPathQuery, body, contentTypeNDJSON)
+	return c.doRequest(ctx, http.MethodPost, "/_bulk", bulkFilterPathQuery, body, contentTypeNDJSON, c != nil && c.disableBulkRetry)
+}
+
+// RetryEnabled reports whether this client performs client-level retries on
+// bulk transport errors and retryable HTTP statuses (502/503/504).
+func (c *Client) RetryEnabled() bool {
+	return c != nil && !c.disableRetry && !c.disableBulkRetry && c.maxRetries > 0
 }
 
 // BulkSlices submits pre-encoded NDJSON action slices directly to POST /_bulk using a
 // single pre-sized pooled buffer, avoiding per-slice io.Reader overhead and trimming
 // unused response metadata via filter_path (compatible with ES 7.x–9.x).
 func (c *Client) BulkSlices(ctx context.Context, slices [][]byte) (*Response, error) {
+	return c.bulkSlices(ctx, slices, c != nil && c.disableBulkRetry)
+}
+
+// BulkSlicesOnce executes a single HTTP attempt of POST /_bulk without client-level
+// retries (still updating dead-node health). Used by the selective bulk retry layer
+// so non-bulk callers sharing the Client retain client-level retries.
+func (c *Client) BulkSlicesOnce(ctx context.Context, slices [][]byte) (*Response, error) {
+	return c.bulkSlices(ctx, slices, true)
+}
+
+func (c *Client) bulkSlices(ctx context.Context, slices [][]byte, singleAttempt bool) (*Response, error) {
 	if c == nil || c.pool == nil {
 		return nil, errors.New("elasticsearch client: uninitialized client")
 	}
@@ -522,7 +597,10 @@ func (c *Client) BulkSlices(ctx context.Context, slices [][]byte) (*Response, er
 	lease := newPayloadLease(release)
 	defer lease.release()
 
-	return c.executePayload(ctx, http.MethodPost, "/_bulk", bulkFilterPathQuery, payload, contentTypeNDJSON, compressed, lease)
+	return c.executePayload(
+		ctx, http.MethodPost, "/_bulk", bulkFilterPathQuery,
+		payload, contentTypeNDJSON, compressed, lease, singleAttempt,
+	)
 }
 
 // Index writes a document to /<index>/_doc (or /<index>/_doc/<docID> when docID is non-empty).
@@ -606,6 +684,16 @@ func (c *Client) Do(
 	body io.Reader,
 	contentType string,
 ) (*Response, error) {
+	return c.doRequest(ctx, method, path, rawQuery, body, contentType, false)
+}
+
+func (c *Client) doRequest(
+	ctx context.Context,
+	method, path, rawQuery string,
+	body io.Reader,
+	contentType string,
+	singleAttempt bool,
+) (*Response, error) {
 	if c == nil || c.pool == nil {
 		return nil, errors.New("elasticsearch client: uninitialized client")
 	}
@@ -614,6 +702,12 @@ func (c *Client) Do(
 	}
 	if !isValidHeaderValue(contentType) {
 		return nil, errors.New("elasticsearch client: invalid Content-Type header")
+	}
+	if hasControlChar(path) || strings.ContainsRune(path, ' ') {
+		return nil, errors.New("elasticsearch client: invalid request path")
+	}
+	if hasControlChar(rawQuery) || strings.ContainsAny(rawQuery, " #") {
+		return nil, errors.New("elasticsearch client: invalid request query")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -626,13 +720,20 @@ func (c *Client) Do(
 	lease := newPayloadLease(release)
 	defer lease.release()
 
+	if method == http.MethodHead && len(payload) > 0 {
+		return nil, errors.New("elasticsearch client: HEAD request cannot have a body")
+	}
 	if method == http.MethodGet && len(payload) > 0 {
 		method = http.MethodPost
 	}
 	if len(payload) == 0 && (method == http.MethodGet || method == http.MethodHead) {
 		contentType = ""
 	}
-	return c.executePayload(ctx, method, path, rawQuery, payload, contentType, compressed, lease)
+	return c.executePayload(ctx, method, path, rawQuery, payload, contentType, compressed, lease, singleAttempt)
+}
+
+func isNonRetryableResponseError(err error) bool {
+	return errors.Is(err, fasthttp.ErrBodyTooLarge) || errors.Is(err, errResponseTooLarge)
 }
 
 func (c *Client) executePayload(
@@ -642,31 +743,35 @@ func (c *Client) executePayload(
 	contentType string,
 	compressed bool,
 	lease *payloadLease,
+	singleAttempt bool,
 ) (*Response, error) {
 	maxAttempts := c.maxAttempts()
-	poolCount := max(c.pool.count(), 1)
-	var lastResp *Response
+	if singleAttempt {
+		maxAttempts = 1
+	}
 	var lastErr error
 	for attempt := range maxAttempts {
 		if err := c.checkCanceled(ctx); err != nil {
-			closeResponse(lastResp)
 			return nil, err
 		}
 		target := c.pool.pick()
 		resp, err := c.doWithNodeLease(ctx, target, method, path, rawQuery, payload, contentType, compressed, lease)
 		if err != nil {
 			safeErr := sanitizeError(err)
-			if c.checkCanceled(ctx) != nil {
-				closeResponse(lastResp)
-				return nil, c.checkCanceled(ctx)
+			if cancelErr := c.checkCanceled(ctx); cancelErr != nil {
+				return nil, cancelErr
+			}
+			if isNonRetryableResponseError(err) {
+				logger.Log.Error("elasticsearch error", "error", safeErr)
+				return nil, safeErr
 			}
 			if !errors.Is(err, fasthttp.ErrNoFreeConns) {
 				c.pool.markFailure(target)
 			}
 			logger.Log.Error("elasticsearch error", "error", safeErr)
-			closeResponse(lastResp)
-			lastResp, lastErr = nil, safeErr
+			lastErr = safeErr
 			if attempt+1 < maxAttempts {
+				poolCount := max(c.pool.count(), 1)
 				if waitErr := c.waitRetryBackoff(ctx, attempt, poolCount); waitErr != nil {
 					return nil, waitErr
 				}
@@ -675,24 +780,18 @@ func (c *Client) executePayload(
 		}
 		if isClientRetryableStatus(resp.StatusCode) {
 			c.pool.markFailure(target)
-			if !c.disableRetry && attempt+1 < maxAttempts {
-				closeResponse(lastResp)
-				lastResp, lastErr = resp, nil
+			if attempt+1 < maxAttempts {
+				closeResponse(resp)
+				poolCount := max(c.pool.count(), 1)
 				if waitErr := c.waitRetryBackoff(ctx, attempt, poolCount); waitErr != nil {
-					closeResponse(lastResp)
 					return nil, waitErr
 				}
 				continue
 			}
-			closeResponse(lastResp)
 			return resp, nil
 		}
 		c.pool.markSuccess(target)
-		closeResponse(lastResp)
 		return resp, nil
-	}
-	if lastResp != nil {
-		return lastResp, nil
 	}
 	return nil, lastErr
 }
@@ -916,7 +1015,7 @@ func (c *Client) doFastHTTPOnce(
 	}
 
 	respBody := fres.Body()
-	if strings.EqualFold(string(fres.Header.Peek("Content-Encoding")), "gzip") && len(respBody) > 0 {
+	if hasSingleGzipEncoding(headers) && len(respBody) > 0 {
 		uncompressed, gunzipErr := fres.BodyUncompressedWithLimit(limit)
 		if gunzipErr != nil {
 			return nil, fmt.Errorf("elasticsearch client: decompress gzip response: %w", gunzipErr)
@@ -1024,7 +1123,7 @@ func (c *Client) doRoundTripper(
 		if readErr != nil {
 			return nil, readErr
 		}
-		isGzip := headers != nil && strings.EqualFold(headers.Get("Content-Encoding"), "gzip") && len(rawData) > 0
+		isGzip := hasSingleGzipEncoding(headers) && len(rawData) > 0
 		if isGzip {
 			gzReader, gzErr := gzip.NewReader(bytes.NewReader(rawData))
 			if gzErr != nil {
@@ -1051,29 +1150,66 @@ func (c *Client) doRoundTripper(
 	}, nil
 }
 
+func hasSingleGzipEncoding(headers http.Header) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	vals := headers.Values("Content-Encoding")
+	if len(vals) == 0 {
+		return false
+	}
+	var coding string
+	for _, raw := range vals {
+		for part := range strings.SplitSeq(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if coding != "" {
+				return false // stacked encodings: do not strip or partially decode
+			}
+			coding = trimmed
+		}
+	}
+	return strings.EqualFold(coding, "gzip") || strings.EqualFold(coding, "x-gzip")
+}
+
 func readBodyWithLimit(r io.Reader, limit int) ([]byte, error) {
+	if limit <= 0 || int64(limit) == math.MaxInt64 {
+		return nil, fmt.Errorf("elasticsearch client: invalid response body size limit %d", limit)
+	}
 	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, fmt.Errorf("elasticsearch client: response body exceeds maximum size of %d bytes", limit)
+		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, limit)
 	}
 	return data, nil
 }
+
+type sanitizedError struct {
+	msg   string
+	cause error
+}
+
+func (e *sanitizedError) Error() string { return e.msg }
+func (e *sanitizedError) Unwrap() error { return e.cause }
 
 func sanitizeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		sanitized := dcpConfig.SanitizeURLCredentials(urlErr.URL)
-		if sanitized != urlErr.URL {
-			cp := *urlErr
-			cp.URL = sanitized
-			return &cp
+	orig := err.Error()
+	clean := config.SanitizeURLCredentialsInText(orig)
+	var innerURL *url.Error
+	if errors.As(err, &innerURL) && innerURL.URL != "" {
+		if cleanURL := dcpConfig.SanitizeURLCredentials(innerURL.URL); cleanURL != innerURL.URL {
+			clean = strings.ReplaceAll(clean, innerURL.URL, cleanURL)
 		}
+	}
+	if clean != orig {
+		return &sanitizedError{msg: clean, cause: err}
 	}
 	return err
 }

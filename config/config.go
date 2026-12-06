@@ -2,11 +2,13 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"math"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -23,6 +25,8 @@ const (
 	maxBatchByteSizeLimit = 1 << 30 // 1 GiB (matches go-dcp)
 	maxConcurrentRequest  = 1024
 	redactedSecret        = "*****"
+	schemeHTTP            = "http"
+	schemeHTTPS           = "https"
 )
 
 func NormalizeClusterKey(clusterKey string) string {
@@ -34,32 +38,33 @@ func NormalizeClusterKey(clusterKey string) string {
 }
 
 type Elasticsearch struct {
-	BatchByteSizeLimit          any                      `yaml:"batchByteSizeLimit"`
-	BatchCommitTickerDuration   *time.Duration           `yaml:"batchCommitTickerDuration"`
-	CollectionIndexMapping      map[string]string        `yaml:"collectionIndexMapping"`
-	MaxConnsPerHost             *int                     `yaml:"maxConnsPerHost"`
-	MaxIdleConnDuration         *time.Duration           `yaml:"maxIdleConnDuration"`
-	ReadTimeout                 *time.Duration           `yaml:"readTimeout"`
-	WriteTimeout                *time.Duration           `yaml:"writeTimeout"`
-	DialTimeout                 *time.Duration           `yaml:"dialTimeout"`
-	MaxConnWaitTimeout          *time.Duration           `yaml:"maxConnWaitTimeout"`
-	MaxResponseBodySize         *int                     `yaml:"maxResponseBodySize"`
-	DiscoverNodesInterval       *time.Duration           `yaml:"discoverNodesInterval"`
-	Retry                       *Retry                   `yaml:"retry"`
-	TLS                         *TLS                     `yaml:"tls"`
-	Clusters                    map[string]Elasticsearch `yaml:"clusters"`
-	RejectionLog                RejectionLog             `yaml:"rejectionLog"`
-	Username                    string                   `yaml:"username"`
-	Password                    string                   `yaml:"password"`
-	TypeName                    string                   `yaml:"typeName"`
-	Urls                        []string                 `yaml:"urls"`
-	BatchSizeLimit              int                      `yaml:"batchSizeLimit"`
-	BatchTickerDuration         time.Duration            `yaml:"batchTickerDuration"`
-	ConcurrentRequest           int                      `yaml:"concurrentRequest"`
-	MaxRetries                  int                      `yaml:"maxRetries"`
-	MaxIdemponentCallAttempts   int                      `yaml:"maxIdemponentCallAttempts"`
-	CompressionEnabled          bool                     `yaml:"compressionEnabled"`
-	DisableDiscoverNodesOnStart bool                     `yaml:"disableDiscoverNodesOnStart"`
+	BatchByteSizeLimit        any                      `yaml:"batchByteSizeLimit"`
+	BatchCommitTickerDuration *time.Duration           `yaml:"batchCommitTickerDuration"`
+	CollectionIndexMapping    map[string]string        `yaml:"collectionIndexMapping"`
+	MaxConnsPerHost           *int                     `yaml:"maxConnsPerHost"`
+	MaxIdleConnDuration       *time.Duration           `yaml:"maxIdleConnDuration"`
+	ReadTimeout               *time.Duration           `yaml:"readTimeout"`
+	WriteTimeout              *time.Duration           `yaml:"writeTimeout"`
+	DialTimeout               *time.Duration           `yaml:"dialTimeout"`
+	MaxConnWaitTimeout        *time.Duration           `yaml:"maxConnWaitTimeout"`
+	MaxResponseBodySize       *int                     `yaml:"maxResponseBodySize"`
+	DiscoverNodesInterval     *time.Duration           `yaml:"discoverNodesInterval"`
+	Retry                     *Retry                   `yaml:"retry"`
+	TLS                       *TLS                     `yaml:"tls"`
+	Clusters                  map[string]Elasticsearch `yaml:"clusters"`
+	RejectionLog              RejectionLog             `yaml:"rejectionLog"`
+	Username                  string                   `yaml:"username"`
+	//nolint:gosec // Non-empty Password is redacted to "*****" in Elasticsearch.MarshalJSON, String, and LogValue.
+	Password                    string        `yaml:"password"`
+	TypeName                    string        `yaml:"typeName"`
+	Urls                        []string      `yaml:"urls"`
+	BatchSizeLimit              int           `yaml:"batchSizeLimit"`
+	BatchTickerDuration         time.Duration `yaml:"batchTickerDuration"`
+	ConcurrentRequest           int           `yaml:"concurrentRequest"`
+	MaxRetries                  int           `yaml:"maxRetries"`
+	MaxIdemponentCallAttempts   int           `yaml:"maxIdemponentCallAttempts"`
+	CompressionEnabled          bool          `yaml:"compressionEnabled"`
+	DisableDiscoverNodesOnStart bool          `yaml:"disableDiscoverNodesOnStart"`
 }
 
 // Retry configures an optional layer that re-submits only the retryable items
@@ -166,6 +171,152 @@ func SanitizeURLs(urls []string) []string {
 	return out
 }
 
+func isURLSchemeByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == '_'
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isURLTokenStopByte(c byte) bool {
+	if c <= 0x20 || c == 0x7f {
+		return true
+	}
+	switch c {
+	case '"', '\'', '`', '<', '>', '|', ')', '}', ',':
+		return true
+	default:
+		return false
+	}
+}
+
+func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end int, ok bool) {
+	start = sep
+	for start > minStart && isURLSchemeByte(text[start-1]) {
+		start--
+	}
+	for start < sep && !isASCIIAlpha(text[start]) {
+		start++
+	}
+	if start == sep {
+		return 0, 0, 0, false
+	}
+	end = sep + 3
+	bracketDepth := 0
+	for end < len(text) {
+		c := text[end]
+		if isURLTokenStopByte(c) {
+			break
+		}
+		if c == '[' {
+			bracketDepth++
+		} else if c == ']' {
+			if bracketDepth == 0 {
+				break
+			}
+			bracketDepth--
+		}
+		end++
+	}
+	tokenEnd = end
+	for tokenEnd > sep+3 {
+		last := text[tokenEnd-1]
+		if last != ':' && last != '.' && last != ';' {
+			break
+		}
+		tokenEnd--
+	}
+	return start, tokenEnd, end, true
+}
+
+// SanitizeURLCredentialsInText scans free-form text (such as error messages or logs)
+// and redacts credentials and sensitive query/fragment tokens only inside embedded
+// scheme://... URL tokens, preserving normal prose (including '@' in field names or emails).
+func SanitizeURLCredentialsInText(text string) string {
+	if !strings.Contains(text, "://") {
+		return text
+	}
+	var sb strings.Builder
+	pos := 0
+	for pos < len(text) {
+		rel := strings.Index(text[pos:], "://")
+		if rel < 0 {
+			break
+		}
+		sep := pos + rel
+		start, tokenEnd, end, ok := findURLTokenBounds(text, pos, sep)
+		if !ok {
+			if sb.Len() > 0 {
+				sb.WriteString(text[pos : sep+3])
+			}
+			pos = sep + 3
+			continue
+		}
+		token := text[start:tokenEnd]
+		sanitized := config.SanitizeURLCredentials(token)
+		if sanitized != token {
+			if sb.Len() == 0 {
+				sb.Grow(len(text))
+				sb.WriteString(text[:start])
+			} else {
+				sb.WriteString(text[pos:start])
+			}
+			sb.WriteString(sanitized)
+			sb.WriteString(text[tokenEnd:end])
+		} else if sb.Len() > 0 {
+			sb.WriteString(text[pos:end])
+		}
+		pos = end
+	}
+	if sb.Len() == 0 {
+		return text
+	}
+	sb.WriteString(text[pos:])
+	return sb.String()
+}
+
+// HasControlChar reports whether s contains ASCII control characters (0x00..0x1F or 0x7F).
+func HasControlChar(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func redactSensitiveStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return m
+	}
+	out := maps.Clone(m)
+	for k, v := range out {
+		switch {
+		case config.IsSensitiveKey(k) && v != "":
+			out[k] = redactedSecret
+		case strings.EqualFold(k, "hosts") && v != "":
+			out[k] = config.SanitizeURLCredentials(v)
+		}
+	}
+	return out
+}
+
+// MarshalJSON serializes Elasticsearch with non-empty Password and embedded URL
+// credentials redacted (TLS key material is already tagged json:"-").
+func (es Elasticsearch) MarshalJSON() ([]byte, error) {
+	type elasticsearchJSON Elasticsearch
+	cp := es
+	if cp.Password != "" {
+		cp.Password = redactedSecret
+	}
+	if len(cp.Urls) > 0 {
+		cp.Urls = SanitizeURLs(cp.Urls)
+	}
+	return json.Marshal(elasticsearchJSON(cp))
+}
+
 // String formats Elasticsearch config with credentials and TLS key material redacted.
 func (es Elasticsearch) String() string {
 	pw := ""
@@ -234,6 +385,31 @@ func (es Elasticsearch) Clone() Elasticsearch {
 type Config struct {
 	Elasticsearch Elasticsearch `yaml:"elasticsearch" mapstructure:"elasticsearch"`
 	Dcp           config.Dcp    `yaml:",inline" mapstructure:",squash"`
+}
+
+// MarshalJSON serializes Config with Elasticsearch and DCP credentials redacted.
+func (c Config) MarshalJSON() ([]byte, error) {
+	type configJSON Config
+	var dcpCopy config.Dcp
+	if cloned := c.Dcp.Clone(); cloned != nil {
+		dcpCopy = *cloned
+	}
+	if dcpCopy.Password != "" {
+		dcpCopy.Password = redactedSecret
+	}
+	if dcpCopy.API.AuthToken != "" {
+		dcpCopy.API.AuthToken = redactedSecret
+	}
+	if len(dcpCopy.Hosts) > 0 {
+		dcpCopy.Hosts = SanitizeURLs(dcpCopy.Hosts)
+	}
+	dcpCopy.Metadata.Config = redactSensitiveStringMap(dcpCopy.Metadata.Config)
+	dcpCopy.Dcp.Group.Membership.Config = redactSensitiveStringMap(dcpCopy.Dcp.Group.Membership.Config)
+	dcpCopy.LeaderElection.Config = redactSensitiveStringMap(dcpCopy.LeaderElection.Config)
+	return json.Marshal(configJSON{
+		Elasticsearch: c.Elasticsearch,
+		Dcp:           dcpCopy,
+	})
 }
 
 // String formats Config with Elasticsearch and DCP credentials redacted.
@@ -369,8 +545,17 @@ func ParseBatchByteSizeLimit(raw any) (int, error) {
 	if raw == nil {
 		return 0, nil
 	}
-	switch raw.(type) {
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, string:
+	switch n := raw.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, string:
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: must be a whole number of bytes (got %v)", n)
+		}
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: must be a whole number of bytes (got %v)", n)
+		}
 	default:
 		return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: unsupported type %T", raw)
 	}
@@ -378,8 +563,8 @@ func ParseBatchByteSizeLimit(raw any) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: %w", err)
 	}
-	if v < 0 {
-		return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: must be non-negative (got %d)", v)
+	if v <= 0 {
+		return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: must be positive (got %d)", v)
 	}
 	if v > maxBatchByteSizeLimit {
 		return 0, fmt.Errorf("elasticsearch.batchByteSizeLimit: %d exceeds maximum %d", v, maxBatchByteSizeLimit)
@@ -400,12 +585,21 @@ func (c *Config) Validate() error {
 		clusterNames = append(clusterNames, name)
 	}
 	slices.Sort(clusterNames)
+	seenNormalized := make(map[string]struct{}, len(clusterNames))
 	for _, name := range clusterNames {
 		if !utf8.ValidString(name) {
 			return fmt.Errorf("elasticsearch.clusters: cluster name %q must be valid UTF-8", name)
 		}
+		nk := NormalizeClusterKey(name)
+		if nk == "" {
+			return fmt.Errorf("elasticsearch.clusters: invalid or reserved cluster name %q", name)
+		}
+		if _, dup := seenNormalized[nk]; dup {
+			return fmt.Errorf("elasticsearch.clusters: duplicate cluster key after normalization %q", nk)
+		}
+		seenNormalized[nk] = struct{}{}
 		block := c.Elasticsearch.Clusters[name]
-		if err := validateElasticsearchBlock("elasticsearch.clusters."+name, &block, true); err != nil {
+		if err := validateElasticsearchBlock("elasticsearch.clusters."+nk, &block, true); err != nil {
 			return err
 		}
 	}
@@ -431,13 +625,42 @@ func validateElasticsearchBlock(prefix string, es *Elasticsearch, isNamed bool) 
 	if err := validateURLs(prefix, es.Urls, !es.TLS.isZero()); err != nil {
 		return err
 	}
+	if err := validateRejectionLog(prefix, es.RejectionLog); err != nil {
+		return err
+	}
 	for col, idx := range es.CollectionIndexMapping {
 		if !utf8.ValidString(col) || !utf8.ValidString(idx) {
 			return fmt.Errorf("%s.collectionIndexMapping: keys and values must be valid UTF-8", prefix)
 		}
+		if col == "" || idx == "" {
+			return fmt.Errorf("%s.collectionIndexMapping: keys and values must be non-empty", prefix)
+		}
+		if HasControlChar(idx) {
+			return fmt.Errorf("%s.collectionIndexMapping: index name for %q contains control character", prefix, col)
+		}
 	}
 	if !utf8.ValidString(es.TypeName) {
 		return fmt.Errorf("%s.typeName: must be valid UTF-8", prefix)
+	}
+	return nil
+}
+
+func validateRejectionLog(prefix string, rl RejectionLog) error {
+	if rl.Index == "" {
+		return nil
+	}
+	if !utf8.ValidString(rl.Index) {
+		return fmt.Errorf("%s.rejectionLog.index: must be valid UTF-8", prefix)
+	}
+	if HasControlChar(rl.Index) {
+		return fmt.Errorf("%s.rejectionLog.index: contains control character", prefix)
+	}
+	trimmed := strings.TrimSpace(rl.Index)
+	if trimmed == "" {
+		return nil
+	}
+	if trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, `/\?#`) {
+		return fmt.Errorf("%s.rejectionLog.index: invalid index name %q", prefix, trimmed)
 	}
 	return nil
 }
@@ -461,6 +684,13 @@ func validateBatchLimits(prefix string, es *Elasticsearch) error {
 	return nil
 }
 
+func validatePositiveDurationPtr(prefix, field string, d *time.Duration) error {
+	if d != nil && *d <= 0 {
+		return fmt.Errorf("%s.%s: must be positive (got %v)", prefix, field, *d)
+	}
+	return nil
+}
+
 func validateClientSettings(prefix string, es *Elasticsearch) error {
 	if es.MaxRetries < 0 {
 		return fmt.Errorf("%s.maxRetries: must be non-negative (got %d)", prefix, es.MaxRetries)
@@ -471,26 +701,31 @@ func validateClientSettings(prefix string, es *Elasticsearch) error {
 	if es.MaxConnsPerHost != nil && *es.MaxConnsPerHost <= 0 {
 		return fmt.Errorf("%s.maxConnsPerHost: must be positive (got %d)", prefix, *es.MaxConnsPerHost)
 	}
-	if es.MaxIdleConnDuration != nil && *es.MaxIdleConnDuration <= 0 {
-		return fmt.Errorf("%s.maxIdleConnDuration: must be positive (got %v)", prefix, *es.MaxIdleConnDuration)
+	for _, item := range []struct {
+		name string
+		val  *time.Duration
+	}{
+		{"maxIdleConnDuration", es.MaxIdleConnDuration},
+		{"readTimeout", es.ReadTimeout},
+		{"writeTimeout", es.WriteTimeout},
+		{"dialTimeout", es.DialTimeout},
+		{"maxConnWaitTimeout", es.MaxConnWaitTimeout},
+	} {
+		if err := validatePositiveDurationPtr(prefix, item.name, item.val); err != nil {
+			return err
+		}
 	}
-	if es.ReadTimeout != nil && *es.ReadTimeout <= 0 {
-		return fmt.Errorf("%s.readTimeout: must be positive (got %v)", prefix, *es.ReadTimeout)
+	if es.MaxResponseBodySize != nil && (*es.MaxResponseBodySize <= 0 || *es.MaxResponseBodySize == math.MaxInt) {
+		return fmt.Errorf(
+			"%s.maxResponseBodySize: must be between 1 and math.MaxInt-1 (got %d)",
+			prefix, *es.MaxResponseBodySize,
+		)
 	}
-	if es.WriteTimeout != nil && *es.WriteTimeout <= 0 {
-		return fmt.Errorf("%s.writeTimeout: must be positive (got %v)", prefix, *es.WriteTimeout)
-	}
-	if es.DialTimeout != nil && *es.DialTimeout <= 0 {
-		return fmt.Errorf("%s.dialTimeout: must be positive (got %v)", prefix, *es.DialTimeout)
-	}
-	if es.MaxConnWaitTimeout != nil && *es.MaxConnWaitTimeout <= 0 {
-		return fmt.Errorf("%s.maxConnWaitTimeout: must be positive (got %v)", prefix, *es.MaxConnWaitTimeout)
-	}
-	if es.MaxResponseBodySize != nil && *es.MaxResponseBodySize <= 0 {
-		return fmt.Errorf("%s.maxResponseBodySize: must be positive (got %d)", prefix, *es.MaxResponseBodySize)
-	}
-	if es.DiscoverNodesInterval != nil && *es.DiscoverNodesInterval < 0 {
-		return fmt.Errorf("%s.discoverNodesInterval: must be non-negative (got %v)", prefix, *es.DiscoverNodesInterval)
+	if es.DiscoverNodesInterval != nil && (*es.DiscoverNodesInterval < 0 || *es.DiscoverNodesInterval == math.MaxInt64) {
+		return fmt.Errorf(
+			"%s.discoverNodesInterval: must be non-negative and less than math.MaxInt64 (got %v)",
+			prefix, *es.DiscoverNodesInterval,
+		)
 	}
 	return nil
 }
@@ -535,47 +770,80 @@ func validateTLSConfig(prefix string, t *TLS) error {
 	return nil
 }
 
+func validateSingleSeedURL(prefix, raw string, hasTLS bool) (string, error) {
+	if HasControlChar(raw) {
+		return "", fmt.Errorf("%s.urls: invalid address %q: contains control character", prefix, config.SanitizeURLCredentials(raw))
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s.urls: empty address", prefix)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		// Omit raw url.Error.Err so unencoded '/', '?', '#', or '%' inside a password
+		// cannot leak via stdlib "invalid port \":secret\" after host" or EscapeError.
+		return "", fmt.Errorf("%s.urls: invalid address %q", prefix, config.SanitizeURLCredentials(trimmed))
+	}
+	sanitized := config.SanitizeURLCredentials(trimmed)
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != schemeHTTP && scheme != schemeHTTPS {
+		return "", fmt.Errorf("%s.urls: unsupported URL scheme %q", prefix, u.Scheme)
+	}
+	if hasTLS && scheme != schemeHTTPS {
+		return "", fmt.Errorf("%s.urls: TLS config requires https scheme (got %q)", prefix, sanitized)
+	}
+	if err := validateSeedURLHostPort(prefix, u, sanitized); err != nil {
+		return "", err
+	}
+	if strings.Contains(u.Path, "@") {
+		return "", fmt.Errorf("%s.urls: unexpected '@' in path of %q", prefix, sanitized)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsRune(trimmed, '#') {
+		return "", fmt.Errorf("%s.urls: query strings and fragments are not supported in seed URL %q", prefix, sanitized)
+	}
+	return scheme, nil
+}
+
+func validateSeedURLHostPort(prefix string, u *url.URL, sanitized string) error {
+	host := u.Hostname()
+	if host == "" || strings.ContainsAny(u.Host, ", \t\r\n") {
+		return fmt.Errorf("%s.urls: invalid host in %q", prefix, sanitized)
+	}
+	if ipPart, zone, hasZone := strings.Cut(host, "%"); hasZone {
+		addr, pErr := netip.ParseAddr(ipPart)
+		if pErr != nil || !addr.Is6() || zone == "" {
+			return fmt.Errorf("%s.urls: invalid IPv6 zone host in %q", prefix, sanitized)
+		}
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s.urls: empty port in %q", prefix, sanitized)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || strings.HasPrefix(portStr, "+") || port < 1 || port > 65535 {
+			return fmt.Errorf("%s.urls: invalid port in %q", prefix, sanitized)
+		}
+	}
+	return nil
+}
+
 func validateURLs(prefix string, urls []string, hasTLS bool) error {
 	if len(urls) == 0 {
 		return fmt.Errorf("%s.urls: at least one address is required", prefix)
 	}
+	var hasHTTP, hasHTTPS bool
 	for _, raw := range urls {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return fmt.Errorf("%s.urls: empty address", prefix)
-		}
-		u, err := url.Parse(trimmed)
+		scheme, err := validateSingleSeedURL(prefix, raw, hasTLS)
 		if err != nil {
-			var urlErr *url.Error
-			if errors.As(err, &urlErr) {
-				return fmt.Errorf(
-					"%s.urls: invalid address %q: %w",
-					prefix, config.SanitizeURLCredentials(trimmed), urlErr.Err,
-				)
-			}
-			return fmt.Errorf("%s.urls: invalid address %q", prefix, config.SanitizeURLCredentials(trimmed))
+			return err
 		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("%s.urls: unsupported URL scheme %q", prefix, u.Scheme)
+		if scheme == schemeHTTPS {
+			hasHTTPS = true
+		} else {
+			hasHTTP = true
 		}
-		if hasTLS && u.Scheme != "https" {
-			return fmt.Errorf("%s.urls: TLS config requires https scheme (got %q)", prefix, config.SanitizeURLCredentials(trimmed))
-		}
-		host := u.Hostname()
-		if host == "" || strings.ContainsAny(u.Host, ", \t\r\n") {
-			return fmt.Errorf("%s.urls: invalid host in %q", prefix, config.SanitizeURLCredentials(trimmed))
-		}
-		if strings.HasSuffix(u.Host, ":") {
-			return fmt.Errorf("%s.urls: empty port in %q", prefix, config.SanitizeURLCredentials(trimmed))
-		}
-		if portStr := u.Port(); portStr != "" {
-			port, pErr := strconv.Atoi(portStr)
-			if pErr != nil || port < 1 || port > 65535 {
-				return fmt.Errorf("%s.urls: invalid port in %q", prefix, config.SanitizeURLCredentials(trimmed))
-			}
-		}
-		if strings.Contains(u.Path, "@") {
-			return fmt.Errorf("%s.urls: unexpected '@' in path of %q", prefix, config.SanitizeURLCredentials(trimmed))
+		if hasHTTP && hasHTTPS {
+			return fmt.Errorf("%s.urls: mixed http and https seed URLs are not allowed", prefix)
 		}
 	}
 	return nil

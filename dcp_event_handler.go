@@ -17,6 +17,22 @@ func (h *DcpEventHandler) drainAndCommitSafe() {
 	}
 }
 
+func (h *DcpEventHandler) drainAndCommitRebalance() {
+	if h == nil || h.bulk == nil {
+		return
+	}
+	if fatal := h.bulk.DrainErr(); fatal != nil {
+		if !h.bulk.IsClosed() && !h.bulk.IsStopping() && !isContextCanceledPanic(fatal) {
+			if taken := h.bulk.TakeFatalErr(); taken != nil {
+				panic(taken)
+			}
+			panic(fatal)
+		}
+		return
+	}
+	h.bulk.FlushPendingCommit()
+}
+
 func (h *DcpEventHandler) BeforeRebalanceStart() {
 	if h == nil || h.bulk == nil {
 		return
@@ -25,11 +41,11 @@ func (h *DcpEventHandler) BeforeRebalanceStart() {
 	// async ES writes remain in flight after vBuckets are released to another pod
 	// and manual checkpoints are not dropped before eviction.
 	h.bulk.SetForceCommit(true)
-	h.drainAndCommitSafe()
+	h.drainAndCommitRebalance()
 }
 
 func (h *DcpEventHandler) AfterRebalanceStart() {
-	h.drainAndCommitSafe()
+	h.drainAndCommitRebalance()
 }
 
 func (h *DcpEventHandler) BeforeRebalanceEnd() {
@@ -37,7 +53,7 @@ func (h *DcpEventHandler) BeforeRebalanceEnd() {
 		return
 	}
 	h.bulk.SetForceCommit(true)
-	h.drainAndCommitSafe()
+	h.drainAndCommitRebalance()
 }
 
 func (h *DcpEventHandler) AfterRebalanceEnd() {
@@ -51,6 +67,7 @@ func (h *DcpEventHandler) BeforeStreamStart() {
 	if h == nil || h.bulk == nil {
 		return
 	}
+	h.bulk.SetStopping(false)
 	h.bulk.SetForceCommit(false)
 	h.bulk.PrepareEndRebalancing()
 }
@@ -66,6 +83,8 @@ func (h *DcpEventHandler) BeforeStreamStop() {
 	// drained stragglers during finalizeBatchConsumerOnClose; force-commit
 	// plus non-panicking Drain guarantees in-flight bulk requests complete and
 	// acknowledged offsets are persisted without aborting go-dcp cleanupOnce.
+	// Any latched fatal async error stays available for connector.Start() to re-panic.
+	h.bulk.SetStopping(true)
 	h.bulk.SetForceCommit(true)
 	h.drainAndCommitSafe()
 }

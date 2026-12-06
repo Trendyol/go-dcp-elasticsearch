@@ -53,6 +53,78 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 			t.Fatalf("leaked secret %q in slog output: %s", secret, logged)
 		}
 	}
+
+	// Config and Elasticsearch MarshalJSON must redact passwords, DCP secrets, and URL credentials
+	// under both encoding/json and jsoniter.
+	cfgWithSecrets := Config{
+		Elasticsearch: Elasticsearch{
+			Urls:     []string{"https://admin:esurlpw@es.internal:9200?token=estokpw"},
+			Username: "elastic",
+			Password: "esbodypassword",
+			TLS:      tlsCfg,
+			Clusters: map[string]Elasticsearch{
+				"analytics": {
+					Urls:     []string{"https://u:clusterurlpw@es2.internal:9200"},
+					Password: "clusterbodypw",
+				},
+			},
+		},
+	}
+	cfgWithSecrets.Dcp.Password = "dcppassword"
+	cfgWithSecrets.Dcp.API.AuthToken = "dcpapitoken"
+	cfgWithSecrets.Dcp.Hosts = []string{"couchbase://cbuser:cbhostpw@cb.internal:11210"}
+	cfgWithSecrets.Dcp.Metadata.Config = map[string]string{
+		"password": "cbmetapassword",
+		"hosts":    "couchbase://u:cbmetahostpw@cb2.internal:11210",
+		"bucket":   "checkpoint",
+	}
+	stdCfg, err := json.Marshal(cfgWithSecrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jiCfg, err := jsoniter.Marshal(cfgWithSecrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdES, err := json.Marshal(&cfgWithSecrets.Elasticsearch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jiES, err := jsoniter.Marshal(&cfgWithSecrets.Elasticsearch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{string(stdCfg), string(jiCfg), string(stdES), string(jiES)} {
+		for _, secret := range []string{
+			"SECRET-CA-PEM", "SECRET-CERT-PEM", "SECRET-PRIVATE-KEY-PEM",
+			"esurlpw", "estokpw", "esbodypassword", "clusterurlpw", "clusterbodypw",
+			"dcppassword", "dcpapitoken", "cbhostpw", "cbmetapassword", "cbmetahostpw",
+		} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("JSON marshal leaked secret %q in %s", secret, out)
+			}
+		}
+	}
+
+	// SanitizeURLCredentialsInText preserves normal prose while redacting embedded URLs.
+	prose := `mapper_parsing_exception: failed to parse field [@timestamp] for 'alice@example.com'? auth_type=foo`
+	if got := SanitizeURLCredentialsInText(prose); got != prose {
+		t.Fatalf("normal prose mutated:\ngot:  %q\nwant: %q", got, prose)
+	}
+	errWithURL := `Post "https://admin:MySecret@es.local:9200/_bulk?api_key=tok123": proxyconnect tcp: https://p:proxypw@proxy:3128: EOF`
+	redactedErr := SanitizeURLCredentialsInText(errWithURL)
+	for _, secret := range []string{"MySecret", "tok123", "proxypw"} {
+		if strings.Contains(redactedErr, secret) {
+			t.Fatalf("leaked secret %q in %q", secret, redactedErr)
+		}
+	}
+	if !strings.HasPrefix(redactedErr, `Post "https://*****@es.local:9200/_bulk`) || !strings.HasSuffix(redactedErr, `: EOF`) {
+		t.Fatalf("unexpected redacted error framing: %q", redactedErr)
+	}
+	piped := `see|https://admin:PIPEPW@es2.local/x`
+	if got := SanitizeURLCredentialsInText(piped); strings.Contains(got, "PIPEPW") {
+		t.Fatalf("leaked piped URL secret: %q", got)
+	}
 }
 
 func TestConfig_CloneAndRetrySliceIsolation(t *testing.T) {
@@ -169,6 +241,54 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 		{"invalid_utf8_mapping", func(c *Config) {
 			c.Elasticsearch.CollectionIndexMapping = map[string]string{"_default": string([]byte{0xff})}
 		}},
+		{"empty_mapping_key", func(c *Config) {
+			c.Elasticsearch.CollectionIndexMapping = map[string]string{"": "idx"}
+		}},
+		{"empty_mapping_val", func(c *Config) {
+			c.Elasticsearch.CollectionIndexMapping = map[string]string{"_default": ""}
+		}},
+		{"trailing_newline_url", func(c *Config) {
+			c.Elasticsearch.Urls = []string{"http://localhost:9200\n"}
+		}},
+		{"mixed_http_https", func(c *Config) {
+			c.Elasticsearch.Urls = []string{"https://es1:9200", "http://es2:9200"}
+		}},
+		{"seed_url_query", func(c *Config) {
+			c.Elasticsearch.Urls = []string{"http://localhost:9200?foo=bar"}
+		}},
+		{"seed_url_fragment", func(c *Config) {
+			c.Elasticsearch.Urls = []string{"http://localhost:9200#frag"}
+		}},
+		{"bad_rejection_log_index", func(c *Config) {
+			c.Elasticsearch.RejectionLog.Index = "../evil"
+		}},
+		{"zero_byte_limit_int", func(c *Config) {
+			c.Elasticsearch.BatchByteSizeLimit = 0
+		}},
+		{"zero_byte_limit_str", func(c *Config) {
+			c.Elasticsearch.BatchByteSizeLimit = "0"
+		}},
+		{"fractional_byte_limit", func(c *Config) {
+			c.Elasticsearch.BatchByteSizeLimit = 1.5
+		}},
+		{"reserved_cluster_key_standalone", func(c *Config) {
+			c.Elasticsearch.Clusters = map[string]Elasticsearch{"DEFAULT": {Urls: []string{"http://es2:9200"}}}
+		}},
+		{"dup_cluster_key_standalone", func(c *Config) {
+			paddedKey := " eu "
+			c.Elasticsearch.Clusters = map[string]Elasticsearch{
+				"eu":      {Urls: []string{"http://es2:9200"}},
+				paddedKey: {Urls: []string{"http://es3:9200"}},
+			}
+		}},
+		{"maxint_resp_size", func(c *Config) {
+			m := math.MaxInt
+			c.Elasticsearch.MaxResponseBodySize = &m
+		}},
+		{"maxint64_discover_interval", func(c *Config) {
+			d := time.Duration(math.MaxInt64)
+			c.Elasticsearch.DiscoverNodesInterval = &d
+		}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,14 +300,28 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 		})
 	}
 
-	// Unparseable URL error must not leak embedded password.
-	c := base()
-	c.Elasticsearch.Urls = []string{"https://admin:supersecretpw@es.local:badport"}
-	err := c.Validate()
-	if err == nil {
-		t.Fatal("expected invalid URL error")
+	// Unparseable URL error must not leak embedded password, including unencoded '/', '?', '#', or '%'.
+	for _, raw := range []string{
+		"https://admin:supersecretpw@es.local:badport",
+		"https://admin:MySuperSecret/123@es.local:9200",
+		"https://admin:MySuperSecret?x=1@es.local:9200",
+		"https://admin:MySuperSecret#frag@es.local:9200",
+	} {
+		c := base()
+		c.Elasticsearch.Urls = []string{raw}
+		err := c.Validate()
+		if err == nil {
+			t.Fatalf("expected invalid URL error for %q", raw)
+		}
+		if strings.Contains(err.Error(), "supersecretpw") || strings.Contains(err.Error(), "MySuperSecret") {
+			t.Fatalf("Validate leaked raw password for %q in error: %v", raw, err)
+		}
 	}
-	if strings.Contains(err.Error(), "supersecretpw") {
-		t.Fatalf("Validate leaked raw password in error: %v", err)
+
+	// RFC 6874 IPv6 zone ID seed URL must validate cleanly.
+	ipv6Cfg := base()
+	ipv6Cfg.Elasticsearch.Urls = []string{"http://[fe80::1%25enP1s0]:9200"}
+	if err := ipv6Cfg.Validate(); err != nil {
+		t.Fatalf("expected valid IPv6 zone seed URL, got %v", err)
 	}
 }

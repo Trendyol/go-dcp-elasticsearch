@@ -2,6 +2,7 @@ package document
 
 import (
 	"bytes"
+	"encoding/json"
 	"time"
 
 	"github.com/Trendyol/go-dcp-elasticsearch/helper"
@@ -26,10 +27,17 @@ type ESActionDocument struct {
 	ID         []byte
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 func encodeDocUpdateSource(partialIndexObjectName string, source []byte) []byte {
-	trimmed := bytes.TrimSpace(source)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(source, utf8BOM))
 	if len(trimmed) == 0 {
 		trimmed = []byte("null")
+	} else if !json.Valid(trimmed) {
+		// Prevent invalid raw JSON bytes from injecting sibling fields or closing the
+		// outer {"doc":...} wrapper to inject top-level _update directives; emit a
+		// guaranteed-invalid JSON object so Elasticsearch rejects only this item.
+		trimmed = nil
 	}
 	out := make([]byte, 0, len(partialIndexObjectName)+len(trimmed)+6)
 	out = append(out, '{', '"')

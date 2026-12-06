@@ -1,14 +1,20 @@
 package elasticsearch
 
 import (
+	"context"
+
 	"github.com/Trendyol/go-dcp-elasticsearch/config"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
 )
 
 type SinkResponseHandlerContext struct {
-	Action *document.ESActionDocument
-	Err    error
+	// Context carries the bulk processor's cancellation context when invoked by
+	// Bulk, allowing handlers performing outbound I/O to abort promptly on shutdown.
+	// Callers constructing SinkResponseHandlerContext directly may leave it nil.
+	Context context.Context
+	Action  *document.ESActionDocument
+	Err     error
 }
 
 type SinkResponseHandlerBulkContext struct {

@@ -113,6 +113,9 @@ func (h *latencyHistogram) observe(d time.Duration) {
 }
 
 func (h *latencyHistogram) snapshot() HistogramSnapshot {
+	// Load sumSecBits BEFORE buckets so observing a sum contribution guarantees
+	// observing the prior bucket increment from observe(), preventing Sum > 0 with Count == 0.
+	sum := math.Float64frombits(h.sumSecBits.Load())
 	buckets := make(map[float64]uint64, latencyHistogramBuckets)
 	var cum uint64
 	for i := range latencyHistogramBuckets {
@@ -123,7 +126,7 @@ func (h *latencyHistogram) snapshot() HistogramSnapshot {
 	return HistogramSnapshot{
 		Buckets: buckets,
 		Count:   total,
-		Sum:     math.Float64frombits(h.sumSecBits.Load()),
+		Sum:     sum,
 	}
 }
 

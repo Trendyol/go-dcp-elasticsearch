@@ -175,8 +175,8 @@ func TestClient_NewElasticClientUninitializedAndHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.disableRetry {
-		t.Fatal("expected client retry disabled when selective retry is enabled")
+	if !c.disableBulkRetry || c.disableRetry {
+		t.Fatalf("expected only bulk retry disabled when selective retry is enabled (disableBulkRetry=%t disableRetry=%t)", c.disableBulkRetry, c.disableRetry)
 	}
 	if urls := c.URLs(); len(urls) != 1 || urls[0] != "https://localhost:9200" {
 		t.Fatalf("unexpected URLs: %v", urls)

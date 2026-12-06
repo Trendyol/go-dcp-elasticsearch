@@ -244,11 +244,16 @@ func TestBulk_StartCommitLoopSyncFanOutAndValidationPanics(t *testing.T) {
 func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 	// "items" field appearing BEFORE "errors": true must still capture item errors.
 	payload := []byte(`{"items":[{"index":{"_index":"idx","_id":"1","status":201}},` +
-		`{"delete":{"_index":"idx","_id":"2","status":400,"error":{"type":"bad"}}},"skip-non-obj",` +
+		`{"delete":{"_index":"idx","_id":"2","status":400,"error":{"type":"bad"}}},` +
 		`{"meta":"not-an-obj"}],"took":3,"errors":true}`)
 	errs, err := parseBulkItemErrorsBytes(payload)
 	if err != nil || len(errs) != 1 || errs[0].id != "2" || errs[0].position != 1 || errs[0].status != 400 {
 		t.Fatalf("unexpected parsed errors: errs=%+v err=%v", errs, err)
+	}
+
+	// Non-object element inside items array must fail explicitly rather than being skipped as success.
+	if _, err := parseBulkItemErrorsBytes([]byte(`{"errors":true,"items":["skip-non-obj"]}`)); err == nil {
+		t.Fatal("expected error for non-object element in items")
 	}
 
 	// Non-array items field fails explicitly instead of silently reporting success.
@@ -287,19 +292,21 @@ func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 	// joinItemErrors fails all submitted actions when position is out of range.
 	submitted := []*document.ESActionDocument{{ID: []byte("a"), IndexName: "idx", Type: document.Index}}
 	ivd, err := joinItemErrors([]bulkItemError{{position: 99, id: "x", index: "idx", msg: "boom\n"}}, submitted)
-	if err == nil || !strings.Contains(ivd[getActionKey(*submitted[0])], "out of range") {
+	if err == nil || !strings.Contains(ivd[0], "out of range") {
 		t.Fatalf("unexpected out-of-range joinItemErrors: ivd=%v err=%v", ivd, err)
 	}
 
-	// requestFunc with maxRetries=0 finalizes items as error.
+	// requestFunc with maxRetries=0 performs a single attempt instead of failing with "max retry cannot be 0".
 	handler := &recordingHandler{}
-	b := buildBulk(esClientWithTransport(t, &stubTransport{}), handler)
-	if err := b.requestFunc(0, []*elasticsearch.BatchItem{indexItem("z")}, b.esClients[""], 0)(); err == nil {
-		t.Fatal("expected error when maxRetries == 0")
+	b := buildBulk(esClientWithTransport(t, &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `{"errors":false}`), nil
+	}}), handler)
+	if err := b.requestFunc(0, []*elasticsearch.BatchItem{indexItem("z")}, b.esClients[""], 0)(); err != nil {
+		t.Fatalf("expected single attempt when maxRetries == 0, got %v", err)
 	}
-	if len(handler.errored) != 1 || b.metric.IndexingErrorActionCounter["idx"] != 1 {
-		t.Fatalf("expected item finalized as error on maxRetries=0, got errored=%v counter=%d",
-			handler.errored, b.metric.IndexingErrorActionCounter["idx"])
+	if len(handler.success) != 1 || b.metric.IndexingSuccessActionCounter["idx"] != 1 {
+		t.Fatalf("expected item finalized as success on maxRetries=0, got success=%v counter=%d",
+			handler.success, b.metric.IndexingSuccessActionCounter["idx"])
 	}
 
 	// backoffDuration boundary branches.

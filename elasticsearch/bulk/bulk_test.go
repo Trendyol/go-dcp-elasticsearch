@@ -164,8 +164,8 @@ func TestBulk_executeSinkResponseHandler(t *testing.T) {
 			{IndexName: "someIndex", ID: []byte("2"), Type: document.Index},
 		}
 
-		errorData := map[string]string{
-			getActionKey(*batchActions[1]): "a error occurred",
+		errorData := map[int]string{
+			1: "a error occurred",
 		}
 
 		// When
@@ -247,13 +247,11 @@ func Test_fillErrorDataWithBulkRequestError(t *testing.T) {
 	result := fillErrorDataWithBulkRequestError(batchActions, errors.New("bulk request error, 400"))
 
 	// Then
-	k1 := getActionKey(*batchActions[0])
-	k2 := getActionKey(*batchActions[1])
-	if result[k1] != "bulk request error, 400" {
-		t.Fatalf("result[k1] must equal `bulk request error, 400` but has %s", result[k1])
+	if result[0] != "bulk request error, 400" {
+		t.Fatalf("result[0] must equal `bulk request error, 400` but has %s", result[0])
 	}
-	if result[k2] != "bulk request error, 400" {
-		t.Fatalf("result[k2] must equal `bulk request error, 400` but has %s", result[k2])
+	if result[1] != "bulk request error, 400" {
+		t.Fatalf("result[1] must equal `bulk request error, 400` but has %s", result[1])
 	}
 }
 

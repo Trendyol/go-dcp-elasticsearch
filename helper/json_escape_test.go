@@ -46,7 +46,7 @@ type stubWriter struct {
 
 func (s stubWriter) Write(p []byte) (int, error) { return s.fn(p) }
 
-func TestMultiDimByteReader_Hardening(t *testing.T) {
+func TestMultiDimByteReader_EdgeCases(t *testing.T) {
 	// Empty inner slices must not cause premature EOF.
 	r := NewMultiDimByteReader([][]byte{{}, []byte("hello"), {}, {}, []byte(" world"), {}})
 	if r.Len() != 11 {
@@ -116,4 +116,29 @@ func TestMultiDimByteReader_Hardening(t *testing.T) {
 	if r5.Len() != 0 {
 		t.Fatalf("expected Len=0 after clamped write, got %d", r5.Len())
 	}
+}
+
+func FuzzAppendEscapedJSONString(f *testing.F) {
+	for _, seed := range [][]byte{
+		[]byte("user-123"),
+		[]byte("a\"b\\c\nd\re\tf"),
+		{0x00, 0x01, 0x1f, 0xff, 0xfe},
+		[]byte("a\u2028b\u2029c"),
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, in []byte) {
+		escaped := AppendEscapedJSONString(nil, in)
+		wrapped := make([]byte, 0, len(escaped)+2)
+		wrapped = append(wrapped, '"')
+		wrapped = append(wrapped, escaped...)
+		wrapped = append(wrapped, '"')
+		if bytes.ContainsAny(wrapped, "\r\n") {
+			t.Fatalf("raw newline in escaped output: %q", wrapped)
+		}
+		var decoded string
+		if err := json.Unmarshal(wrapped, &decoded); err != nil {
+			t.Fatalf("invalid JSON string produced for %x: %v (%q)", in, err, wrapped)
+		}
+	})
 }

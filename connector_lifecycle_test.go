@@ -21,7 +21,7 @@ import (
 	"github.com/Trendyol/go-dcp/models"
 )
 
-func TestYAMLConfig_ASTEnvExpansionHardening(t *testing.T) {
+func TestYAMLConfig_ASTEnvExpansion(t *testing.T) {
 	t.Setenv("ES_SIZE", "250")
 	t.Setenv("ES_COMP", "true")
 	t.Setenv("ES_TICK", "2s")
@@ -31,6 +31,10 @@ func TestYAMLConfig_ASTEnvExpansionHardening(t *testing.T) {
 	t.Setenv("ES_CHAIN_2", "SECOND_ORDER_SECRET")
 	t.Setenv("ES_COMMENT_INJECT", "ignored\nusername: evil")
 	t.Setenv("ES_CLUSTER_KEY", "analytics")
+	t.Setenv("ES_EMPTY", "")
+	t.Setenv("ES_MERGE", "<<")
+	t.Setenv("ES_GOOD", "ok")
+	t.Setenv("ES_TAGGED_INT", "42")
 
 	yamlPath := filepath.Join(t.TempDir(), "config.yml")
 	content := `
@@ -41,9 +45,14 @@ elasticsearch:
   username: "${ES_CHAIN_1}"
   password: "${ES_PASS_INJECT}"
   typeName: ${ES_NULL_STR}
-  batchSizeLimit: ${ES_SIZE}
+  batchSizeLimit: !!int ${ES_TAGGED_INT}
+  concurrentRequest: ${ES_SIZE}
   compressionEnabled: ${ES_COMP}
   batchTickerDuration: ${ES_TICK}
+  collectionIndexMapping:
+    "${ES_MERGE}": idx-merge
+    empty: ${ES_EMPTY}
+    nested: prefix${bad_${ES_GOOD}
   clusters:
     "${ES_CLUSTER_KEY}":
       urls:
@@ -56,9 +65,20 @@ elasticsearch:
 	if err != nil {
 		t.Fatalf("unexpected YAML decode error: %v", err)
 	}
-	if cfg.Elasticsearch.BatchSizeLimit != 250 || !cfg.Elasticsearch.CompressionEnabled || cfg.Elasticsearch.BatchTickerDuration != 2*time.Second {
-		t.Fatalf("typed env vars failed to decode: size=%d comp=%t tick=%v",
-			cfg.Elasticsearch.BatchSizeLimit, cfg.Elasticsearch.CompressionEnabled, cfg.Elasticsearch.BatchTickerDuration)
+	if cfg.Elasticsearch.BatchSizeLimit != 42 || cfg.Elasticsearch.ConcurrentRequest != 250 ||
+		!cfg.Elasticsearch.CompressionEnabled || cfg.Elasticsearch.BatchTickerDuration != 2*time.Second {
+		t.Fatalf("typed/tagged env vars failed to decode: size=%d conc=%d comp=%t tick=%v",
+			cfg.Elasticsearch.BatchSizeLimit, cfg.Elasticsearch.ConcurrentRequest,
+			cfg.Elasticsearch.CompressionEnabled, cfg.Elasticsearch.BatchTickerDuration)
+	}
+	if cfg.Elasticsearch.CollectionIndexMapping["<<"] != "idx-merge" {
+		t.Fatalf("merge key literal was altered: %+v", cfg.Elasticsearch.CollectionIndexMapping)
+	}
+	if v, ok := cfg.Elasticsearch.CollectionIndexMapping["empty"]; !ok || v != "" {
+		t.Fatalf("empty env var must stay empty string, got ok=%t v=%q", ok, v)
+	}
+	if cfg.Elasticsearch.CollectionIndexMapping["nested"] != "prefix${bad_ok" {
+		t.Fatalf("non-greedy nested placeholder mismatch: %q", cfg.Elasticsearch.CollectionIndexMapping["nested"])
 	}
 	if cfg.Elasticsearch.MaxRetries != 0 {
 		t.Fatalf("YAML injection mutated maxRetries to %d", cfg.Elasticsearch.MaxRetries)
@@ -224,6 +244,146 @@ func TestDcpEventHandler_NilGuardsRebalanceAndNoPanicOnFatalDrain(t *testing.T) 
 	eh.BeforeStreamStop() // must not panic
 	if commits.Load() != 0 {
 		t.Fatalf("expected 0 commits after fatal async error, got %d", commits.Load())
+	}
+	// Fatal error must stay latched after BeforeStreamStop (so connector.Start can re-panic).
+	if fatal := b.TakeFatalErr(); fatal == nil {
+		t.Fatal("expected fatal async error to remain latched after BeforeStreamStop")
+	}
+
+	// Rebalance hooks must re-panic latched non-cancellation fatal errors while active.
+	eh.BeforeStreamStart()
+	b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", DefaultMapper(couchbase.Event{IsMutated: true, Key: []byte("k2"), Value: []byte(`{}`)})
+	}, nil, nil)
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		eh.BeforeRebalanceStart()
+	}()
+	if !panicked {
+		t.Fatal("expected BeforeRebalanceStart to re-panic latched fatal async error")
+	}
+}
+
+func TestConnector_ShutdownHookArmsTimerAndBatchMapperIsolationAndStartRePanicsFatal(t *testing.T) {
+	// batchMapper reslicing, mutating items, or calling view.Ack()/view.Commit() early
+	// must not break original batch Ack after ES bulk completes.
+	ack := &recordingAcknowledger{}
+	var ackedDuringBulk int
+	stOK := newTestESServer(t, func(_ string, w http.ResponseWriter) {
+		a, _, _ := ack.snapshot()
+		ackedDuringBulk = len(a)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"errors":false}`))
+	})
+	conn := newTestBulkAndConnector(t, stOK, ack, 10, nil, nil)
+	conn.mapper = nil
+	conn.batchMapper = func(view *models.Batch) [][]document.ESActionDocument {
+		out := make([][]document.ESActionDocument, len(view.Items))
+		for i := range view.Items {
+			out[i] = []document.ESActionDocument{document.NewIndexAction(view.Items[i].Key, []byte(`{}`), nil)}
+		}
+		view.Ack()
+		view.Commit()
+		view.Items[0].CollectionName = "corrupted"
+		view.Items = nil
+		return out
+	}
+	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 10, AutoAck: false}, conn.handleBatch)
+	bc.SetAcknowledger(ack)
+	mut := makeMutationEvent(1, 7, "_default", "k1", `{"v":1}`)
+	bc.OnMutation(mut)
+	if err := bc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	ackedSeqs, commits, _ := ack.snapshot()
+	if ackedDuringBulk != 0 {
+		t.Fatalf("premature view.Ack() inside batchMapper acked %d items before ES flush", ackedDuringBulk)
+	}
+	if len(ackedSeqs) != 1 || ackedSeqs[0] != 7 || commits != 1 {
+		t.Fatalf("expected original batch acked once (seq 7) and committed once, got seqs=%v commits=%d", ackedSeqs, commits)
+	}
+
+	// shutdownHookCollector arms drain timer even without caller calling connector.Close().
+	cFail := newTestESServer(t, func(_ string, w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"boom"}`))
+	})
+	bHook, err := bulk.NewBulk(&config.Config{
+		Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      2,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		},
+	}, nil, map[string]*client.Client{"": cFail}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookConn := &connector{
+		dcp:                  &stubDcp{},
+		bulk:                 bHook,
+		esClients:            map[string]*client.Client{"": cFail},
+		shutdownDrainTimeout: 30 * time.Millisecond,
+	}
+	hc := &shutdownHookCollector{onClose: hookConn.beginShutdown}
+	hc.Close()
+	if !bHook.IsStopping() {
+		t.Fatal("expected beginShutdown to set stopping=true before stream stop")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if !bHook.IsClosed() {
+		t.Fatal("expected armed drainTimer to cancel bulk after timeout")
+	}
+	hookConn.stopShutdownDrainTimer()
+	bHook.Close()
+
+	// connector.Start() re-panics a latched fatal async error after dcp.Start() returns (finite mode).
+	cFail2 := newTestESServer(t, func(_ string, w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"finite-boom"}`))
+	})
+	bFin, err := bulk.NewBulk(&config.Config{
+		Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      2,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		},
+	}, nil, map[string]*client.Client{"": cFail2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bFin.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("f1"), []byte(`{}`), nil)}
+	}, nil, nil)
+	(&DcpEventHandler{bulk: bFin}).BeforeStreamStop()
+	finReady := make(chan struct{})
+	close(finReady)
+	finConn := &connector{
+		dcp:       &stubDcp{ready: finReady},
+		bulk:      bFin,
+		esClients: map[string]*client.Client{"": cFail2},
+	}
+	finPanicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				finPanicked = true
+			}
+		}()
+		finConn.Start()
+	}()
+	if !finPanicked {
+		t.Fatal("expected connector.Start() to re-panic latched fatal bulk error on normal exit")
 	}
 }
 

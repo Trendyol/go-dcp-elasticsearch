@@ -2,10 +2,14 @@ package bulk
 
 import (
 	"bytes"
+	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +78,9 @@ func TestParseBulkItemErrors_StrictValidation(t *testing.T) {
 		{"errors_true_zero_failed", `{"errors":true,"items":[{"index":{"_id":"1","status":201}}]}`, 1},
 		{"short_items_array", `{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}`, 2},
 		{"corrupt_item_status", `{"errors":true,"items":[{"index":{"status":"not-int","error":{"type":"bad"}}}]}`, 1},
+		{"duplicate_errors_false", `{"errors":true,"items":[{"index":{"status":500,"error":{"type":"x"}}}],"errors":false}`, 1},
+		{"duplicate_items", `{"items":[{"index":{"status":201}}],"errors":true,"items":[{"index":{"status":500,"error":{"type":"x"}}}]}`, 1},
+		{"non_object_item", `{"errors":true,"items":[null,{"index":{"status":500,"error":{"type":"x"}}}]}`, 2},
 	}
 	for _, tc := range badPayloads {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,6 +88,18 @@ func TestParseBulkItemErrors_StrictValidation(t *testing.T) {
 				t.Fatalf("expected parse error for %s (%s)", tc.name, tc.body)
 			}
 		})
+	}
+
+	// HTTP status >= 400 without "error" object must still be reported (except delete 404).
+	items, err := parseBulkItemErrorsBytesWithCount([]byte(`{"errors":true,"items":[{"delete":{"_id":"d","status":404}},{"index":{"_id":"b","status":429}}]}`), 2)
+	if err != nil || len(items) != 1 || items[0].position != 1 || items[0].status != 429 {
+		t.Fatalf("expected only position 1 status 429 error, got items=%+v err=%v", items, err)
+	}
+
+	// Empty-string JSON key "" and duplicate "error": null must not hide an item error.
+	items, err = parseBulkItemErrorsBytesWithCount([]byte(`{"errors":true,"items":[{"":{},"index":{"_id":"1","status":500,"error":{"type":"x"},"error":null}}]}`), 1)
+	if err != nil || len(items) != 1 || items[0].status != 500 {
+		t.Fatalf("expected item error detected past empty key and duplicate null error, got items=%+v err=%v", items, err)
 	}
 }
 
@@ -102,9 +121,21 @@ func TestRetry_BackoffOverflowAndFastHTTPSentinels(t *testing.T) {
 		fasthttp.ErrDialTimeout,
 		fasthttp.ErrTLSHandshakeTimeout,
 		fasthttp.ErrConnectionClosed,
+		fasthttp.ErrTimeout,
+		context.DeadlineExceeded,
+		&url.Error{Op: "Post", URL: "http://es", Err: io.ErrUnexpectedEOF},
 	} {
 		if !isRetryableTransportErr(err) {
 			t.Fatalf("expected %v to be retryable", err)
+		}
+	}
+	for _, err := range []error{
+		context.Canceled,
+		&url.Error{Op: "Post", URL: "http://es", Err: context.Canceled},
+		&url.Error{Op: "Post", URL: "http://es", Err: x509.UnknownAuthorityError{}},
+	} {
+		if isRetryableTransportErr(err) {
+			t.Fatalf("expected %v NOT to be retryable", err)
 		}
 	}
 }
@@ -252,6 +283,8 @@ func TestBulk_PipelineAckPanicDoesNotDeadlockAndCloseStopsRetrySleep(t *testing.
 	st503 := &stubTransport{responder: func(_ int) (*http.Response, error) {
 		return jsonResp(http.StatusServiceUnavailable, `{"error":"busy"}`), nil
 	}}
+	var retryAcked, retryCommitted atomic.Int32
+	recHandler := &recordingHandler{}
 	bRetry, err := NewBulk(
 		&config.Config{Elasticsearch: config.Elasticsearch{
 			BatchSizeLimit:         10,
@@ -267,22 +300,280 @@ func TestBulk_PipelineAckPanicDoesNotDeadlockAndCloseStopsRetrySleep(t *testing.
 				MaxInterval:     10 * time.Second,
 			},
 		}},
-		nil,
+		func() { retryCommitted.Add(1) },
 		map[string]*client.Client{"": esClientWithTransport(t, st503)},
-		&recordingHandler{},
+		recHandler,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bRetry.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
 		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("k"), []byte(`{}`), nil)}
-	}, nil, nil)
+	}, func() { retryAcked.Add(1) }, func() { retryCommitted.Add(1) })
 	time.Sleep(30 * time.Millisecond)
 	start := time.Now()
 	bRetry.Close()
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("Close() did not cancel retry backoff sleep promptly: %v", time.Since(start))
 	}
+	if retryAcked.Load() != 0 || retryCommitted.Load() != 0 {
+		t.Fatalf("canceled batch must NOT be acked or committed (ack=%d commit=%d)", retryAcked.Load(), retryCommitted.Load())
+	}
+	if len(recHandler.errored) != 0 {
+		t.Fatalf("canceled batch must NOT invoke OnError(context.Canceled), got %+v", recHandler.errored)
+	}
+}
+
+func TestBulk_CloseBoundsHungSyncFlushAndCommitPanicUnlocksAndPositionalErrors(t *testing.T) {
+	// Bulk.Close() arms drainTimer BEFORE flushLock.Lock() when a sync flush hangs.
+	inFlight := make(chan struct{})
+	stHang := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		select {
+		case <-inFlight:
+		default:
+			close(inFlight)
+		}
+		time.Sleep(5 * time.Second)
+		return nil, context.Canceled
+	}}
+	bHang, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         1,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, stHang)},
+		&recordingHandler{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHang.shutdownDrainTimeout = 50 * time.Millisecond
+	var hangAcked atomic.Int32
+	go bHang.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("h"), []byte(`{}`), nil)}
+	}, func() { hangAcked.Add(1) }, nil)
+	<-inFlight
+	closeStart := time.Now()
+	doneClose := make(chan struct{})
+	go func() {
+		defer close(doneClose)
+		bHang.Close()
+	}()
+	// Wait until reqCtx canceled by drainTimer (stubTransport doesn't select on ctx, check reqCtx directly).
+	deadline := time.After(time.Second)
+	for bHang.requestContext().Err() == nil {
+		select {
+		case <-deadline:
+			t.Fatalf("Bulk.Close() did not arm drainTimer before flushLock.Lock() (%v)", time.Since(closeStart))
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// commitAfterAck panic must release commitMu via defer (no deadlock on FlushPendingCommit).
+	bCommit, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		func() {},
+		map[string]*client.Client{"": esClientWithTransport(t, &stubTransport{})},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bCommit.Close()
+	assertBulkPanics(t, func() {
+		bCommit.commitAfterAck(func() { panic("commit boom") })
+	})
+	bCommit.hasUncommittedAcks.Store(true)
+	bCommit.FlushPendingCommit()
+
+	// Duplicate action keys are finalized strictly by position (item 0 succeeds, item 1 fails).
+	recPos := &recordingHandler{}
+	bPos := &Bulk{
+		metric: &Metric{
+			IndexingSuccessActionCounter: map[string]int64{},
+			IndexingErrorActionCounter:   map[string]int64{},
+		},
+		sinkResponseHandler: recPos,
+	}
+	a0 := document.NewIndexActionWithIndexName("idx", []byte("same"), []byte(`{"v":0}`), nil)
+	a1 := document.NewIndexActionWithIndexName("idx", []byte("same"), []byte(`{"v":1}`), nil)
+	bPos.finalizeProcess([]*document.ESActionDocument{&a0, &a1}, map[int]string{1: "bad doc 1"})
+	if len(recPos.success) != 1 || len(recPos.errored) != 1 {
+		t.Fatalf("expected 1 success + 1 error for duplicate keys, got success=%d err=%d", len(recPos.success), len(recPos.errored))
+	}
+
+	// Oversized first unique error in formatAggregatedErrors includes a truncated prefix (not 0 bytes).
+	hugeMsg := strings.Repeat("E", maxAggregatedErrorBytes+1000)
+	agg := formatAggregatedErrors("hdr:\n", []*document.ESActionDocument{&a0}, map[int]string{0: hugeMsg})
+	if !strings.Contains(agg.Error(), "EEEE") || !strings.Contains(agg.Error(), "...(truncated)") {
+		t.Fatalf("expected truncated prefix for oversized first error, got %q", agg.Error())
+	}
+
+	// No quadratic nested retry multiplication when client-level retries are enabled.
+	var eofCalls atomic.Int32
+	cRetry, err := client.NewClient(client.Config{
+		Addresses:  []string{"http://es:9200"},
+		MaxRetries: 3, // maxAttempts = 4
+		Transport: &stubTransport{responder: func(_ int) (*http.Response, error) {
+			eofCalls.Add(1)
+			return nil, io.ErrUnexpectedEOF
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRetry.Close()
+	item := &elasticsearch.BatchItem{Action: &a0, Bytes: []byte("{}\n{}\n")}
+	_ = bPos.requestFunc(0, []*elasticsearch.BatchItem{item}, cRetry, 3)()
+	if eofCalls.Load() != 4 {
+		t.Fatalf("expected 4 total attempts (no quadratic retry), got %d", eofCalls.Load())
+	}
+}
+
+func TestBulk_AddActionsByteChunkingAndEmptyPendingAcksAndFullDetach(t *testing.T) {
+	var calls atomic.Int32
+	stOK := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResp(http.StatusOK, `{"errors":false}`), nil
+	}}
+	b, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         100,
+			BatchByteSizeLimit:     120,
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, stOK)},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ackCount atomic.Int32
+	b.AddActions(&models.ListenerContext{Ack: func() { ackCount.Add(1) }}, time.Now(), []document.ESActionDocument{
+		document.NewIndexAction([]byte("a1"), []byte(`{"pad":"012345678901234567890123456789"}`), nil),
+		document.NewIndexAction([]byte("a2"), []byte(`{"pad":"012345678901234567890123456789"}`), nil),
+		document.NewIndexAction([]byte("a3"), []byte(`{"pad":"012345678901234567890123456789"}`), nil),
+	}, "_default", true)
+	b.flushMessages()
+	if calls.Load() < 3 || ackCount.Load() != 1 {
+		t.Fatalf("expected AddActions chunked into >=3 calls and 1 ack, got calls=%d acks=%d", calls.Load(), ackCount.Load())
+	}
+
+	// Empty AddActions ack is flushed on Close() even when len(batch) == 0.
+	b.AddActions(&models.ListenerContext{Ack: func() { ackCount.Add(1) }}, time.Now(), nil, "_default", true)
+	b.Close()
+	if ackCount.Load() != 2 {
+		t.Fatalf("expected empty tail ack drained on Close(), got %d", ackCount.Load())
+	}
+
+	// OnBeforeBulk retained BatchItems, *BatchItem, Action, and Bytes stay intact across batch reset.
+	var retained []*elasticsearch.BatchItem
+	bh := &bulkRetainingHandler{onBefore: func(items []*elasticsearch.BatchItem) {
+		if retained == nil {
+			retained = items
+		}
+	}}
+	bDet, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, stOK)},
+		bh,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bDet.Close()
+	bDet.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("first"), []byte(`{"n":1}`), nil)}
+	}, nil, nil)
+	snapBytes := string(retained[0].Bytes)
+	bDet.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{document.NewIndexAction([]byte("second"), []byte(`{"n":2}`), nil)}
+	}, nil, nil)
+	if retained[0] == nil || retained[0].Action == nil || string(retained[0].Action.ID) != "first" || string(retained[0].Bytes) != snapBytes {
+		t.Fatalf("retained BatchItem corrupted after reset: %+v", retained[0])
+	}
+
+	// Invalid DocUpdate JSON is rejected per-item without poisoning healthy sibling items in the same batch.
+	stCap := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `{"errors":false,"items":[{"update":{"_id":"good","status":200}}]}`), nil
+	}}
+	recUpd := &recordingHandler{}
+	bUpd, err := NewBulk(
+		&config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}},
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, stCap)},
+		recUpd,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bUpd.Close()
+	badUpd := document.NewDocUpdateAction([]byte("bad"), []byte(`1,"role":"admin"`), nil, "details")
+	goodUpd := document.NewDocUpdateAction([]byte("good"), []byte(`{"ok":true}`), nil, "details")
+	bUpd.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{badUpd, goodUpd}
+	}, nil, nil)
+	if len(recUpd.errored) != 1 || recUpd.errored[0] != "bad" || len(recUpd.success) != 1 || recUpd.success[0] != "good" {
+		t.Fatalf("expected bad isolated and good succeeded, got err=%v ok=%v", recUpd.errored, recUpd.success)
+	}
+}
+
+type bulkRetainingHandler struct {
+	recordingHandler
+	onBefore func([]*elasticsearch.BatchItem)
+}
+
+func (h *bulkRetainingHandler) OnBeforeBulk(ctx *elasticsearch.SinkResponseHandlerBulkContext) {
+	if h.onBefore != nil {
+		h.onBefore(ctx.BatchItems)
+	}
+}
+
+func FuzzParseBulkItemErrors(f *testing.F) {
+	for _, seed := range []string{
+		`{"errors":false,"items":[]}`,
+		`{"errors":true,"items":[{"index":{"_id":"1","_index":"idx","status":400,"error":{"type":"bad"}}}]}`,
+		`{"items":[{"delete":{"_id":"1","status":404}}],"errors":false}`,
+		`{"errors":true,"items":[{"":{},"index":{"status":429}}]}`,
+		`{}`,
+	} {
+		f.Add([]byte(seed), -1)
+		f.Add([]byte(seed), 1)
+	}
+	f.Fuzz(func(_ *testing.T, data []byte, expected int) {
+		_, _ = parseBulkItemErrorsBytesWithCount(data, expected)
+	})
 }
 
 func TestBulk_HotKeyArenaCompactionAndRebalanceDropsPendingAcksAndBoundedIndexCardinality(t *testing.T) {

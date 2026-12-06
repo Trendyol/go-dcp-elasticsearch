@@ -2,12 +2,14 @@ package dcpelasticsearch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -41,7 +43,23 @@ import (
 
 const defaultConnectorShutdownDrainTimeout = 15 * time.Second
 
-var envVarPattern = regexp.MustCompile(`\$\{([^}]+)\}`)
+var envVarPattern = regexp.MustCompile(`\$\{([^{}]+)\}`)
+
+type shutdownHookCollector struct {
+	prometheus.Collector
+	onClose func()
+}
+
+func (s *shutdownHookCollector) Close() {
+	if s != nil && s.onClose != nil {
+		s.onClose()
+	}
+}
+
+func isContextCanceledPanic(v any) bool {
+	err, ok := v.(error)
+	return ok && errors.Is(err, context.Canceled)
+}
 
 type Connector interface {
 	Start()
@@ -67,6 +85,10 @@ type connector struct {
 	commitStopCh         chan struct{}
 	commitDoneCh         chan struct{}
 	shutdownDrainTimeout time.Duration
+	drainTimerMu         sync.Mutex
+	drainTimer           *time.Timer
+	drainTimerOnce       sync.Once
+	drainTimerStopped    bool
 	closeOnce            sync.Once
 	started              bool
 	closing              bool
@@ -116,16 +138,70 @@ func (c *connector) Start() {
 	}
 
 	c.tracerComponent.Store(tracing.NewTracerComponent())
+	startReturned := false
 	defer func() {
 		c.stopCommitWaiter()
+		var fatal any
 		if c.bulk != nil {
+			c.bulk.SetStopping(true)
 			c.bulk.Close()
+			fatal = c.bulk.TakeFatalErr()
 		}
 		if doneCh != nil {
 			<-doneCh
 		}
+		closeElasticsearchClients(c.esClients)
+		c.stopShutdownDrainTimer()
+		if startReturned && fatal != nil && !isContextCanceledPanic(fatal) {
+			panic(fatal)
+		}
 	}()
 	c.dcp.Start()
+	startReturned = true
+}
+
+func (c *connector) armShutdownDrainTimer() {
+	c.drainTimerOnce.Do(func() {
+		drainTimeout := c.shutdownDrainTimeout
+		if drainTimeout <= 0 {
+			drainTimeout = defaultConnectorShutdownDrainTimeout
+		}
+		// Bound shutdown even when Elasticsearch is unreachable and MaxRetries is math.MaxInt.
+		timer := time.AfterFunc(drainTimeout, func() {
+			if c.bulk != nil {
+				c.bulk.Cancel()
+			}
+			closeElasticsearchClients(c.esClients)
+		})
+		c.drainTimerMu.Lock()
+		stopped := c.drainTimerStopped
+		if !stopped {
+			c.drainTimer = timer
+		}
+		c.drainTimerMu.Unlock()
+		if stopped {
+			timer.Stop()
+		}
+	})
+}
+
+func (c *connector) stopShutdownDrainTimer() {
+	c.drainTimerMu.Lock()
+	c.drainTimerStopped = true
+	timer := c.drainTimer
+	c.drainTimer = nil
+	c.drainTimerMu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+func (c *connector) beginShutdown() {
+	c.stopCommitWaiter()
+	if c.bulk != nil {
+		c.bulk.SetStopping(true)
+	}
+	c.armShutdownDrainTimer()
 }
 
 func (c *connector) stopCommitWaiter() {
@@ -146,36 +222,26 @@ func (c *connector) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
-		c.stopCommitWaiter()
+		c.beginShutdown()
+		defer func() {
+			c.stopShutdownDrainTimer()
 
-		drainTimeout := c.shutdownDrainTimeout
-		if drainTimeout <= 0 {
-			drainTimeout = defaultConnectorShutdownDrainTimeout
-		}
-		// Bound shutdown even when Elasticsearch is unreachable and MaxRetries is math.MaxInt.
-		drainTimer := time.AfterFunc(drainTimeout, func() {
-			if c.bulk != nil {
-				c.bulk.Cancel()
+			c.stateMu.Lock()
+			doneCh := c.commitDoneCh
+			c.stateMu.Unlock()
+			if doneCh != nil {
+				<-doneCh
 			}
+
 			closeElasticsearchClients(c.esClients)
-		})
+		}()
+
 		if c.dcp != nil {
 			c.dcp.Close()
 		}
-		drainTimer.Stop()
-
 		if c.bulk != nil {
 			c.bulk.Close()
 		}
-
-		c.stateMu.Lock()
-		doneCh := c.commitDoneCh
-		c.stateMu.Unlock()
-		if doneCh != nil {
-			<-doneCh
-		}
-
-		closeElasticsearchClients(c.esClients)
 	})
 }
 
@@ -241,7 +307,13 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		if shouldFinish {
 			defer listenerTrace.Finish()
 		}
-		mapped := c.batchMapper(batch)
+		// Pass an isolated view so batchMapper cannot break batch.Ack via reslicing,
+		// in-place item mutation, or premature Ack/Commit calls.
+		view := &models.Batch{
+			Items: slices.Clone(origItems),
+			Bytes: batch.Bytes,
+		}
+		mapped := c.batchMapper(view)
 		if len(mapped) > len(origItems) {
 			logger.Log.Warn(
 				"batch mapper returned more entries than batch items; ignoring trailing entries",
@@ -290,23 +362,25 @@ func expandEnvInYAMLNode(node *yaml.Node) {
 	if node.Kind == yaml.ScalarNode {
 		replaced := false
 		expanded := envVarPattern.ReplaceAllStringFunc(node.Value, func(match string) string {
-			sub := envVarPattern.FindStringSubmatch(match)
-			if len(sub) == 2 {
-				if val, exists := os.LookupEnv(sub[1]); exists {
-					replaced = true
-					return val
-				}
+			name := match[2 : len(match)-1]
+			if val, exists := os.LookupEnv(name); exists {
+				replaced = true
+				return val
 			}
 			return match
 		})
 		if replaced {
 			node.Value = expanded
-			// Clear Tag for unquoted non-null simple scalars so typed YAML fields
-			// (int/bool/duration) decode, while preserving quoted values, null literals,
-			// and multiline/comment-bearing strings safely as literal !!str.
-			if node.Style == 0 && !isYAMLNullLiteral(expanded) && !strings.ContainsAny(expanded, "\n\r#") {
+			// Preserve explicit YAML tags (e.g. !!int ${ES_SIZE}). Otherwise clear Tag
+			// for unquoted non-empty, non-merge, non-null simple scalars so typed YAML
+			// fields decode, while keeping empty strings, merge keys ("<<"), quoted
+			// values, null literals, and multiline/comment-bearing strings as !!str.
+			switch {
+			case node.Style&yaml.TaggedStyle != 0:
+			case node.Style == 0 && expanded != "" && expanded != "<<" &&
+				!isYAMLNullLiteral(expanded) && !strings.ContainsAny(expanded, "\n\r#"):
 				node.Tag = ""
-			} else {
+			default:
 				node.Tag = "!!str"
 			}
 		}
@@ -468,7 +542,14 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 	}
 
 	conn.dcp.SetEventHandler(&DcpEventHandler{bulk: conn.bulk})
-	dcpClient.SetMetricCollectors(metric.NewMetricCollector(conn.bulk))
+	// Wrap the metric collector with Close() so go-dcp's dcp.close() invokes
+	// conn.beginShutdown() unconditionally at the start of SIGTERM/SIGINT/SIGABRT
+	// or healthcheck shutdown (even when API.Disabled is true and before
+	// BatchConsumer.BeforeStreamStop flushes buffered stragglers).
+	dcpClient.SetMetricCollectors(&shutdownHookCollector{
+		Collector: metric.NewMetricCollector(conn.bulk),
+		onClose:   conn.beginShutdown,
+	})
 	succeeded = true
 	return conn, nil
 }

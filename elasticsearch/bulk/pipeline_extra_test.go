@@ -45,9 +45,9 @@ func TestPipeline_SlotResetAndRecycleEdgeCases(t *testing.T) {
 		t.Fatalf("expected freeSlots capped at 2, got %d", len(p.freeSlots))
 	}
 
-	reused := p.acquireSlot(1)
-	if reused == nil || len(p.freeSlots) != 1 {
-		t.Fatalf("expected acquireSlot to pop from pool, remaining=%d", len(p.freeSlots))
+	reused, ok := p.acquireSlot(nil, 1)
+	if !ok || reused == nil || len(p.freeSlots) != 1 {
+		t.Fatalf("expected acquireSlot to pop from pool, ok=%t remaining=%d", ok, len(p.freeSlots))
 	}
 }
 
@@ -97,7 +97,7 @@ func TestPipeline_SubmitSkippedIdleAndFatalErrorPaths(t *testing.T) {
 
 	// Idle submitSkipped acknowledges and commits immediately.
 	var acked, committed atomic.Int32
-	b.pipeline.submitSkipped(b, func() { acked.Add(1) }, func() { committed.Add(1) })
+	b.pipeline.submitSkipped(b, func() { acked.Add(1) }, func() { committed.Add(1) }, false)
 	if acked.Load() != 1 || committed.Load() != 1 {
 		t.Fatalf("expected immediate ack+commit when idle, got ack=%d commit=%d", acked.Load(), committed.Load())
 	}
@@ -125,7 +125,7 @@ func TestPipeline_SubmitSkippedIdleAndFatalErrorPaths(t *testing.T) {
 
 	// acquireSlot surfaces fatalErr via waitAndTakeFatalLocked.
 	assertBulkPanics(t, func() {
-		_ = b.pipeline.acquireSlot(1)
+		_, _ = b.pipeline.acquireSlot(b, 1)
 	})
 
 	// submit surfaces fatalErr and recycles the slot.
@@ -135,7 +135,7 @@ func TestPipeline_SubmitSkippedIdleAndFatalErrorPaths(t *testing.T) {
 	slot := newBatchSlot(1)
 	slot.batchKeys["k"] = 0
 	assertBulkPanics(t, func() {
-		b.pipeline.submit(b, slot, nil, nil)
+		b.pipeline.submit(b, slot, nil, nil, false)
 	})
 
 	// submitSkipped surfaces fatalErr via waitAndTakeFatalLocked.
@@ -143,7 +143,7 @@ func TestPipeline_SubmitSkippedIdleAndFatalErrorPaths(t *testing.T) {
 	b.pipeline.fatalErr = "injected-skip-err"
 	b.pipeline.mu.Unlock()
 	assertBulkPanics(t, func() {
-		b.pipeline.submitSkipped(b, nil, nil)
+		b.pipeline.submitSkipped(b, nil, nil, false)
 	})
 
 	// drainNoPanic clears fatalErr without panicking.
