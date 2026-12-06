@@ -2,8 +2,8 @@ package elasticsearch
 
 import (
 	"github.com/Trendyol/go-dcp-elasticsearch/config"
+	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
-	"github.com/elastic/go-elasticsearch/v7"
 )
 
 type SinkResponseHandlerContext struct {
@@ -17,10 +17,13 @@ type SinkResponseHandlerBulkContext struct {
 
 type SinkResponseHandlerInitContext struct {
 	Config               *config.Config
-	ElasticsearchClient  *elasticsearch.Client
-	ElasticsearchClients map[string]*elasticsearch.Client
+	ElasticsearchClient  *client.Client
+	ElasticsearchClients map[string]*client.Client
 }
 
+// SinkResponseHandler receives lifecycle and per-action bulk callbacks.
+// Implementations MUST be safe for concurrent calls when concurrentRequest > 1
+// (the default is 4) or when multiple Elasticsearch clusters are configured.
 type SinkResponseHandler interface {
 	OnSuccess(ctx *SinkResponseHandlerContext)
 	OnError(ctx *SinkResponseHandlerContext)

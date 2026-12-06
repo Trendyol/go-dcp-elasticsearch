@@ -3,15 +3,15 @@ package couchbase
 import (
 	"time"
 
+	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
 	"github.com/Trendyol/go-dcp/tracing"
-
-	"github.com/elastic/go-elasticsearch/v7"
 )
 
 type Event struct {
-	ElasticsearchClient *elasticsearch.Client
+	ElasticsearchClient *client.Client
 	ListenerTrace       tracing.ListenerTrace
 	EventTime           time.Time
+	ScopeName           string
 	CollectionName      string
 	Key                 []byte
 	Value               []byte
@@ -25,7 +25,7 @@ type Event struct {
 }
 
 func NewDeleteEvent(
-	esClient *elasticsearch.Client,
+	esClient *client.Client,
 	key []byte, value []byte,
 	collectionName string, cas uint64, eventTime time.Time, vbID uint16, seqNo uint64, revNo uint64,
 ) Event {
@@ -44,7 +44,7 @@ func NewDeleteEvent(
 }
 
 func NewExpireEvent(
-	esClient *elasticsearch.Client,
+	esClient *client.Client,
 	key []byte, value []byte,
 	collectionName string, cas uint64, eventTime time.Time, vbID uint16, seqNo uint64, revNo uint64,
 ) Event {
@@ -63,7 +63,7 @@ func NewExpireEvent(
 }
 
 func NewMutateEvent(
-	esClient *elasticsearch.Client,
+	esClient *client.Client,
 	key []byte, value []byte,
 	collectionName string, cas uint64, eventTime time.Time, vbID uint16, seqNo uint64, revNo uint64,
 ) Event {

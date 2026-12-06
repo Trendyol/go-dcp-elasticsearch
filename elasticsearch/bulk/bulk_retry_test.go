@@ -15,9 +15,7 @@ import (
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
-	"github.com/Trendyol/go-dcp-elasticsearch/helper"
 	"github.com/Trendyol/go-dcp/logger"
-	esv7 "github.com/elastic/go-elasticsearch/v7"
 )
 
 // TestMain initializes the shared logger so retry paths that emit warn logs
@@ -69,11 +67,10 @@ func indexItem(id string) *elasticsearch.BatchItem {
 	}
 }
 
-func buildBulk(esClient *esv7.Client, handler *recordingHandler) *Bulk {
+func buildBulk(esClient *client.Client, handler *recordingHandler) *Bulk {
 	return &Bulk{
-		readers:           []*helper.MultiDimByteReader{helper.NewMultiDimByteReader(nil)},
 		concurrentRequest: 1,
-		esClients:         map[string]*esv7.Client{"": esClient},
+		esClients:         map[string]*client.Client{"": esClient},
 		metric: &Metric{
 			IndexingSuccessActionCounter: map[string]int64{},
 			IndexingErrorActionCounter:   map[string]int64{},
@@ -86,7 +83,7 @@ func buildBulk(esClient *esv7.Client, handler *recordingHandler) *Bulk {
 
 // esClientForServer builds a v7 client pointed at the test server with node
 // discovery disabled so no background requests are issued.
-func esClientForServer(t *testing.T, url string) *esv7.Client {
+func esClientForServer(t *testing.T, url string) *client.Client {
 	t.Helper()
 	interval := time.Hour
 	c, err := client.NewElasticClientFromElasticsearch(&config.Elasticsearch{
@@ -98,6 +95,7 @@ func esClientForServer(t *testing.T, url string) *esv7.Client {
 	if err != nil {
 		t.Fatalf("build es client: %v", err)
 	}
+	t.Cleanup(c.Close)
 	return c
 }
 
@@ -271,9 +269,9 @@ func jsonResp(code int, body string) *http.Response {
 // esClientWithTransport builds a client whose transport is fully stubbed, with
 // the client's own retry disabled so error/status handling is driven entirely
 // by our retry loop.
-func esClientWithTransport(t *testing.T, rt http.RoundTripper) *esv7.Client {
+func esClientWithTransport(t *testing.T, rt http.RoundTripper) *client.Client {
 	t.Helper()
-	c, err := esv7.NewClient(esv7.Config{
+	c, err := client.NewClient(client.Config{
 		Addresses:    []string{"http://localhost:9200"},
 		Transport:    rt,
 		DisableRetry: true,
@@ -281,6 +279,7 @@ func esClientWithTransport(t *testing.T, rt http.RoundTripper) *esv7.Client {
 	if err != nil {
 		t.Fatalf("build es client: %v", err)
 	}
+	t.Cleanup(c.Close)
 	return c
 }
 
@@ -559,10 +558,9 @@ func Test_bulkRequest_PerClusterRetryIsolation(t *testing.T) {
 	handler := &recordingHandler{}
 	b := &Bulk{
 		concurrentRequest:   1,
-		readers:             []*helper.MultiDimByteReader{helper.NewMultiDimByteReader(nil)},
 		metric:              newMetric(),
 		sinkResponseHandler: handler,
-		esClients: map[string]*esv7.Client{
+		esClients: map[string]*client.Client{
 			"":          esClientWithTransport(t, defaultST),
 			"analytics": esClientWithTransport(t, analyticsST),
 		},

@@ -11,5 +11,8 @@ type BatchItem struct {
 }
 
 func (b *BatchItem) MarkSkipped() {
+	if b == nil {
+		return
+	}
 	b.IsSkipped = true
 }

@@ -92,3 +92,81 @@ func Test_ApplyDefaults_ClusterNoInheritWhenDefaultRetryNil(t *testing.T) {
 		t.Fatal("cluster must not gain retry when default cluster has none")
 	}
 }
+
+func Test_ApplyDefaults_TunedBatchAndCommitDefaults(t *testing.T) {
+	c := &Config{Elasticsearch: Elasticsearch{Urls: []string{"http://localhost:9200"}}}
+	c.ApplyDefaults()
+	es := c.Elasticsearch
+	if es.BatchSizeLimit != 1000 {
+		t.Fatalf("BatchSizeLimit = %d, want 1000", es.BatchSizeLimit)
+	}
+	if es.BatchTickerDuration != time.Second {
+		t.Fatalf("BatchTickerDuration = %v, want 1s", es.BatchTickerDuration)
+	}
+	if es.ConcurrentRequest != 4 {
+		t.Fatalf("ConcurrentRequest = %d, want 4", es.ConcurrentRequest)
+	}
+	if es.BatchCommitTickerDuration == nil || *es.BatchCommitTickerDuration != 5*time.Second {
+		t.Fatalf("BatchCommitTickerDuration = %v, want 5s", es.BatchCommitTickerDuration)
+	}
+
+	// Explicit 0s must be preserved (signals immediate per-batch commit).
+	zero := time.Duration(0)
+	c2 := &Config{Elasticsearch: Elasticsearch{
+		Urls:                      []string{"http://localhost:9200"},
+		BatchCommitTickerDuration: &zero,
+	}}
+	c2.ApplyDefaults()
+	if c2.Elasticsearch.BatchCommitTickerDuration == nil || *c2.Elasticsearch.BatchCommitTickerDuration != 0 {
+		t.Fatalf("explicit 0s BatchCommitTickerDuration must be preserved, got %v", c2.Elasticsearch.BatchCommitTickerDuration)
+	}
+}
+
+func Test_NormalizeClusterKeyAndClusters(t *testing.T) {
+	if got := NormalizeClusterKey("  DEFAULT "); got != "" {
+		t.Fatalf("expected empty for reserved default, got %q", got)
+	}
+	if got := NormalizeClusterKey("  analytics  "); got != "analytics" {
+		t.Fatalf("expected trimmed analytics, got %q", got)
+	}
+	if got := NormalizeClusterKey("   "); got != "" {
+		t.Fatalf("expected empty for whitespace, got %q", got)
+	}
+
+	empty := &Config{}
+	if err := empty.NormalizeElasticsearchClusterKeys(); err != nil {
+		t.Fatalf("unexpected error for empty clusters: %v", err)
+	}
+
+	valid := &Config{Elasticsearch: Elasticsearch{
+		Clusters: map[string]Elasticsearch{
+			" eu ": {Urls: []string{"http://eu:9200"}},
+		},
+	}}
+	if err := valid.NormalizeElasticsearchClusterKeys(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := valid.Elasticsearch.Clusters["eu"]; !ok {
+		t.Fatalf("expected normalized key 'eu', got %+v", valid.Elasticsearch.Clusters)
+	}
+
+	for _, bad := range []string{"", "   ", "default", "DeFaUlT"} {
+		cfg := &Config{Elasticsearch: Elasticsearch{
+			Clusters: map[string]Elasticsearch{bad: {Urls: []string{"http://x:9200"}}},
+		}}
+		if err := cfg.NormalizeElasticsearchClusterKeys(); err == nil {
+			t.Fatalf("expected error for reserved/empty key %q", bad)
+		}
+	}
+
+	padded := " eu "
+	dup := &Config{Elasticsearch: Elasticsearch{
+		Clusters: map[string]Elasticsearch{
+			"eu":   {Urls: []string{"http://eu1:9200"}},
+			padded: {Urls: []string{"http://eu2:9200"}},
+		},
+	}}
+	if err := dup.NormalizeElasticsearchClusterKeys(); err == nil {
+		t.Fatal("expected duplicate normalized key error")
+	}
+}

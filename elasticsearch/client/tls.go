@@ -3,25 +3,38 @@ package client
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 
 	"github.com/Trendyol/go-dcp-elasticsearch/config"
+	"github.com/Trendyol/go-dcp/logger"
 )
 
 func buildTLSConfig(cfg *config.TLS) (*tls.Config, error) {
+	if cfg == nil {
+		return nil, errors.New("tls config cannot be nil")
+	}
+	if (len(cfg.Cert) > 0) != (len(cfg.Key) > 0) {
+		return nil, errors.New("load client cert: both cert and key must be provided")
+	}
+	if cfg.SkipVerify {
+		logger.Log.Warn("elasticsearch TLS certificate verification is disabled (skipVerify=true)")
+	}
+
 	tlsConfig := &tls.Config{
-		InsecureSkipVerify: cfg.SkipVerify,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: cfg.SkipVerify, //nolint:gosec // Explicitly opt-in via config.TLS.SkipVerify with warning logged above.
 	}
 
 	if len(cfg.CaCert) > 0 {
 		caPool := x509.NewCertPool()
 		if !caPool.AppendCertsFromPEM(cfg.CaCert) {
-			return nil, fmt.Errorf("failed to append CA cert")
+			return nil, errors.New("failed to append CA cert")
 		}
 		tlsConfig.RootCAs = caPool
 	}
 
-	if len(cfg.Cert) > 0 && len(cfg.Key) > 0 {
+	if len(cfg.Cert) > 0 {
 		cert, err := tls.X509KeyPair(cfg.Cert, cfg.Key)
 		if err != nil {
 			return nil, fmt.Errorf("load client cert: %w", err)
