@@ -61,14 +61,16 @@ func (h *DcpEventHandler) AfterRebalanceEnd() {
 	if h == nil || h.bulk == nil {
 		return
 	}
-	h.bulk.SetForceCommit(false)
+	if !h.bulk.IsShuttingDown() && (h.isShuttingDown == nil || !h.isShuttingDown()) {
+		h.bulk.SetForceCommit(false)
+	}
 }
 
 func (h *DcpEventHandler) BeforeStreamStart() {
 	if h == nil || h.bulk == nil {
 		return
 	}
-	if h.isShuttingDown == nil || !h.isShuttingDown() {
+	if !h.bulk.IsShuttingDown() && (h.isShuttingDown == nil || !h.isShuttingDown()) {
 		h.bulk.SetStopping(false)
 		h.bulk.SetForceCommit(false)
 	}

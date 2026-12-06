@@ -36,7 +36,7 @@ func encodeDocUpdateSource(partialIndexObjectName string, source []byte) []byte 
 	} else if !json.Valid(trimmed) {
 		// Prevent invalid raw JSON bytes from injecting sibling fields or closing the
 		// outer {"doc":...} wrapper to inject top-level _update directives; emit a
-		// guaranteed-invalid JSON object so Bulk.partitionValidUpdateActions (or
+		// guaranteed-invalid JSON object so bulk's partitionValidUpdateActions (or
 		// Elasticsearch for direct callers) rejects this item without mutating siblings.
 		trimmed = nil
 	}

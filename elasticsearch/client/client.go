@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1204,38 +1206,68 @@ type sanitizedError struct {
 func (e *sanitizedError) Error() string { return e.msg }
 func (e *sanitizedError) Unwrap() error { return e.cause }
 
-func replaceURLErrorStrings(clean string, err error) string {
-	if err == nil {
-		return clean
+const (
+	maxURLErrorWalkDepth = 64
+	maxURLErrorWalkNodes = 256
+)
+
+func recordURLErrorURL(ue *url.Error, seen map[string]struct{}, out *[]string) {
+	if ue == nil || ue.URL == "" {
+		return
 	}
-	if u, ok := asDirectURLError(err); ok && u.URL != "" {
-		if cleanURL := dcpConfig.SanitizeURLCredentials(u.URL); cleanURL != u.URL {
-			clean = strings.ReplaceAll(clean, u.URL, cleanURL)
-			quotedOrig := strconv.Quote(u.URL)
-			quotedClean := strconv.Quote(cleanURL)
-			clean = strings.ReplaceAll(clean, quotedOrig, quotedClean)
+	if _, exists := seen[ue.URL]; exists {
+		return
+	}
+	seen[ue.URL] = struct{}{}
+	*out = append(*out, ue.URL)
+}
+
+func collectURLErrorStrings(err error, depth int, remaining *int, seen map[string]struct{}, out *[]string) {
+	if err == nil || depth >= maxURLErrorWalkDepth || *remaining <= 0 {
+		return
+	}
+	*remaining--
+	if ue, ok := any(err).(*url.Error); ok {
+		recordURLErrorURL(ue, seen, out)
+	}
+	if asErr, ok := any(err).(interface{ As(any) bool }); ok {
+		var ue *url.Error
+		if asErr.As(&ue) {
+			recordURLErrorURL(ue, seen, out)
 		}
 	}
 	if inner := errors.Unwrap(err); inner != nil {
-		return replaceURLErrorStrings(clean, inner)
+		collectURLErrorStrings(inner, depth+1, remaining, seen, out)
+		return
 	}
 	if multi, ok := any(err).(interface{ Unwrap() []error }); ok {
 		for _, child := range multi.Unwrap() {
-			clean = replaceURLErrorStrings(clean, child)
+			collectURLErrorStrings(child, depth+1, remaining, seen, out)
 		}
 	}
-	return clean
 }
 
-func asDirectURLError(err error) (*url.Error, bool) {
-	var ue *url.Error
-	if !errors.As(err, &ue) {
-		return nil, false
+func replaceURLErrorStrings(clean string, err error) string {
+	var urls []string
+	seen := make(map[string]struct{})
+	remaining := maxURLErrorWalkNodes
+	collectURLErrorStrings(err, 0, &remaining, seen, &urls)
+	if len(urls) == 0 {
+		return clean
 	}
-	if err.Error() == ue.Error() {
-		return ue, true
+	// Replace longest URLs first so shorter prefixes do not disrupt matching longer URLs.
+	slices.SortFunc(urls, func(a, b string) int {
+		return cmp.Compare(len(b), len(a))
+	})
+	for _, rawURL := range urls {
+		cleanURL := dcpConfig.SanitizeURLCredentials(rawURL)
+		if cleanURL == rawURL {
+			continue
+		}
+		clean = strings.ReplaceAll(clean, strconv.Quote(rawURL), strconv.Quote(cleanURL))
+		clean = strings.ReplaceAll(clean, rawURL, cleanURL)
 	}
-	return nil, false
+	return clean
 }
 
 func sanitizeError(err error) error {
@@ -1243,8 +1275,10 @@ func sanitizeError(err error) error {
 		return nil
 	}
 	orig := err.Error()
-	clean := config.SanitizeURLCredentialsInText(orig)
-	clean = replaceURLErrorStrings(clean, err)
+	// Replace structured *url.Error URLs before free-text scanning so URLs with spaces
+	// or escaped quotes redact their full userinfo/query before partial rewriting.
+	clean := replaceURLErrorStrings(orig, err)
+	clean = config.SanitizeURLCredentialsInText(clean)
 	if clean != orig {
 		return &sanitizedError{msg: clean, cause: err}
 	}

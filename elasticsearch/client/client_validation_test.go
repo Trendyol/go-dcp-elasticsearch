@@ -240,6 +240,21 @@ func TestClient_TLSMinVersionAndPartialMTLS(t *testing.T) {
 	if _, err := buildTLSConfig(&config.TLS{CaCert: commented}); err != nil {
 		t.Fatalf("expected # comments in CA bundle accepted, got %v", err)
 	}
+	// Leading malformed PEM marker typos (4 dashes or missing space) must be rejected.
+	for name, prefix := range map[string]string{
+		"four_dashes":   "----BEGIN CERTIFICATE-----\nAAAA\n----END CERTIFICATE-----\n",
+		"missing_space": "-----BEGINCERTIFICATE-----\nAAAA\n-----ENDCERTIFICATE-----\n",
+	} {
+		bundle := append([]byte(prefix), validPEM...)
+		if _, err := buildTLSConfig(&config.TLS{CaCert: bundle}); err == nil {
+			t.Fatalf("expected malformed leading PEM prefix %s rejected", name)
+		}
+	}
+	// OpenSSL metadata preamble followed by a #-commented disabled cert must be accepted.
+	mixedPreamble := append([]byte("subject=CN = Root CA\n# -----BEGIN CERTIFICATE-----\n# disabled\n# -----END CERTIFICATE-----\n"), validPEM...)
+	if _, err := buildTLSConfig(&config.TLS{CaCert: mixedPreamble}); err != nil {
+		t.Fatalf("expected OpenSSL preamble + # commented cert accepted, got %v", err)
+	}
 }
 
 func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
@@ -285,6 +300,17 @@ func TestDiscovery_PublishAddressValidationAndDeduplication(t *testing.T) {
 	}
 	if got := parsePublishAddress("169.254.169.254:9200", true, false); got != "169.254.169.254:9200" {
 		t.Fatalf("expected link-local allowed when seed is link-local, got %q", got)
+	}
+	// Non-link-local cloud IMDS endpoints must stay blocked even when allowLinkLocal is true.
+	for _, imds := range []string{
+		"[fd00:ec2::254]:80",
+		"100.100.100.200:80",
+		"metadata.google.internal:80",
+		"metadata.goog:80",
+	} {
+		if got := parsePublishAddress(imds, true, false); got != "" {
+			t.Fatalf("expected cloud metadata %q blocked even with allowLinkLocal=true, got %q", imds, got)
+		}
 	}
 	if got := parsePublishAddress("node1/10.0.0.5:9200", false, false); got != "10.0.0.5:9200" {
 		t.Fatalf("unexpected valid IPv4 publish address: %q", got)
@@ -678,6 +704,105 @@ func TestClient_MethodPathValidationResponseLimitGzipAndCancel(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type customAsURLError struct {
+	prefix string
+	target *url.Error
+}
+
+func (e *customAsURLError) Error() string { return e.prefix + ": " + e.target.Error() }
+
+func (e *customAsURLError) As(dst any) bool {
+	if p, ok := dst.(**url.Error); ok {
+		*p = e.target
+		return true
+	}
+	return false
+}
+
+type cyclicWrapError struct {
+	next error
+}
+
+func (e *cyclicWrapError) Error() string { return "cyclic" }
+func (e *cyclicWrapError) Unwrap() error { return e.next }
+
+func TestSanitizeError_StructuredURLErrorOrderingAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		secrets []string
+	}{
+		{
+			name: "space_in_path_and_query_token",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "http://user:pw@host:9200/a b?token=secretTok",
+				Err: errors.New("fail"),
+			},
+			secrets: []string{"user:pw", "secretTok"},
+		},
+		{
+			name: "quote_in_path_and_query_token",
+			err: &url.Error{
+				Op:  "Get",
+				URL: `http://user:pw@host:9200/a"b?token=quoteTok`,
+				Err: errors.New("fail"),
+			},
+			secrets: []string{"user:pw", "quoteTok"},
+		},
+		{
+			name: "space_and_at_in_password",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "http://a@b:p w@host:9200",
+				Err: errors.New("fail"),
+			},
+			secrets: []string{"a@b", "p w"},
+		},
+		{
+			name: "prefix_overlapping_joined_url_errors",
+			err: errors.Join(
+				&url.Error{Op: "Get", URL: "http://u:p@h", Err: errors.New("short")},
+				&url.Error{Op: "Get", URL: "http://u:p@h/a b?token=longerSecret", Err: errors.New("long")},
+			),
+			secrets: []string{"u:p", "longerSecret"},
+		},
+		{
+			name: "custom_as_wrapper_without_unwrap",
+			err: &customAsURLError{
+				prefix: "wrapped",
+				target: &url.Error{
+					Op:  "Post",
+					URL: "http://u:asPw@host:9200/p q?api_key=asKey",
+					Err: errors.New("eof"),
+				},
+			},
+			secrets: []string{"asPw", "asKey"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			safe := sanitizeError(tc.err)
+			for _, sec := range tc.secrets {
+				if strings.Contains(safe.Error(), sec) {
+					t.Fatalf("sanitizeError leaked %q in %q", sec, safe.Error())
+				}
+			}
+		})
+	}
+
+	// Typed-nil *url.Error returned via custom As must not panic.
+	nilAs := &customAsURLError{prefix: "nil", target: nil}
+	_ = replaceURLErrorStrings("nil: <nil>", nilAs)
+
+	// Cyclic Unwrap() chain must terminate cleanly without stack overflow.
+	cyc := &cyclicWrapError{}
+	cyc.next = cyc
+	if got := sanitizeError(cyc); any(got) != any(cyc) {
+		t.Fatalf("expected cyclic error without URLs returned unchanged, got %v", got)
+	}
+}
 
 func FuzzParsePublishAddress(f *testing.F) {
 	for _, seed := range []string{

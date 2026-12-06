@@ -13,7 +13,8 @@ Understanding what happens when a bulk request fails is critical for reliability
   (or any subsequent pipelined batches), so DCP replays from that point on restart. When `concurrentRequest > 1`, the
   async worker panic is captured in `pipeline.fatalErr` and re-panicked on the next batch submission or `Drain()`
   (`Close()` drains safely without double-panicking). When `concurrentRequest <= 1`, `flushLocked()` resets the batch,
-  releases `flushLock`, and panics immediately.
+  releases `flushLock`, and panics immediately (during graceful stop or close, non-cancellation failures are latched and
+  surfaced via `Drain()` / `DrainErr()` / `connector.Start()` instead of aborting teardown).
 * **`SinkResponseHandler` registered:** Each item outcome is passed to `OnSuccess` or `OnError` (once per item, after
   any retries finish). The batch does **not** panic and proceeds to `OnAfterBulk`, `Ack()`, and `Commit()`. On shutdown
   cancellation (`context.Canceled`), `finalizeProcess`, `OnError`, `OnAfterBulk`, `Ack()`, and `Commit()` are all skipped
@@ -155,8 +156,8 @@ Behavior notes:
   (`HEAD /<index>`) and `IndicesCreate` (`PUT /<index>`) on HTTP `404` with a `30s` timeout, treating HTTP `400`
   `resource_already_exists_exception` as benign during concurrent replica startup. Other errors log (with bounded
   response previews) and **panic**.
-* `OnError` derives its `30s` timeout from `ctx.Context` (falling back to `context.Background()` so shutdown aborts
-  promptly), redacts embedded URL credentials via `config.SanitizeURLCredentialsInText` (preserving normal prose like
+* `OnError` derives its `30s` timeout from `ctx.Context` (falling back to `context.Background()` when `nil`) so shutdown
+  aborts promptly, redacts embedded URL credentials via `config.SanitizeURLCredentialsInText` (preserving normal prose like
   `[@timestamp]` and emails), truncates `Error` to `64 KiB` and optional `Source` to `1 MiB`, marshals `RejectionLog`,
   and calls `Index` (`POST /<index>/_doc?refresh=false`) with up to 3 bounded retries on HTTP `429` (plus the client's
   retry/failover loop on `502`/`503`/`504` and transport errors). Marshal or write errors log and **panic**.

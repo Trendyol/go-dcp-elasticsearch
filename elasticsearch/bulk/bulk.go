@@ -92,6 +92,8 @@ type Bulk struct {
 	commitLoopRunning       atomic.Bool
 	forceCommit             atomic.Bool
 	stopping                atomic.Bool
+	shuttingDown            atomic.Bool
+	syncCanceled            atomic.Bool
 	closing                 atomic.Bool
 	isDcpRebalancing        bool
 }
@@ -233,13 +235,33 @@ func (b *Bulk) SetStopping(stopping bool) {
 	b.stopping.Store(stopping)
 }
 
-// IsStopping reports whether the stream is in graceful stop mode.
+// MarkShuttingDown permanently latches shutdown mode so concurrent stream-start
+// or rebalance-end hooks cannot clear stopping or forceCommit during teardown.
+func (b *Bulk) MarkShuttingDown() {
+	if b == nil {
+		return
+	}
+	b.shuttingDown.Store(true)
+	b.stopping.Store(true)
+	b.forceCommit.Store(true)
+}
+
+// IsShuttingDown reports whether permanent shutdown mode has been latched.
+func (b *Bulk) IsShuttingDown() bool {
+	return b != nil && b.shuttingDown.Load()
+}
+
+// IsStopping reports whether the stream is in graceful stop or shutdown mode.
 func (b *Bulk) IsStopping() bool {
-	return b != nil && b.stopping.Load()
+	return b != nil && (b.stopping.Load() || b.shuttingDown.Load())
 }
 
 func (b *Bulk) isStopping() bool {
-	return b.stopping.Load()
+	return b.stopping.Load() || b.shuttingDown.Load()
+}
+
+func (b *Bulk) isForceCommit() bool {
+	return b.forceCommit.Load() || b.shuttingDown.Load()
 }
 
 func (b *Bulk) isShutdownCancellation(err error) bool {
@@ -247,6 +269,16 @@ func (b *Bulk) isShutdownCancellation(err error) bool {
 		return true
 	}
 	return errors.Is(err, context.Canceled) && (b.isClosed() || b.isStopping())
+}
+
+func (b *Bulk) isShutdownPanic(err error) bool {
+	return errors.Is(err, errShutdownCanceled) ||
+		(errors.Is(err, context.Canceled) && (b.isClosed() || b.requestContext().Err() != nil))
+}
+
+func (b *Bulk) isShutdownPanicVal(v any) bool {
+	err, ok := v.(error)
+	return ok && b.isShutdownPanic(err)
 }
 
 func (b *Bulk) recordSyncFatal(val any) {
@@ -784,8 +816,7 @@ func (b *Bulk) appendActionsToSlot(
 func (b *Bulk) executeSlotSafe(slot *batchSlot) (panicVal any, canceled bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			if err, ok := r.(error); ok && errors.Is(err, context.Canceled) &&
-				(b.isClosed() || b.requestContext().Err() != nil) {
+			if err, ok := r.(error); ok && b.isShutdownPanic(err) {
 				canceled = true
 				return
 			}
@@ -806,7 +837,7 @@ func (b *Bulk) executeBatch(items []*dcpElasticsearch.BatchItem, size, byteSize 
 		})
 	}
 	err := b.sendBatch(items, size, byteSize, latestEventTime)
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, errShutdownCanceled) {
 		return true
 	}
 	if err != nil && b.sinkResponseHandler == nil {
@@ -836,6 +867,9 @@ func (b *Bulk) ProcessBatch(
 	}
 	if b.pipeline != nil {
 		b.processBatchPipelined(count, mapAt, ackFn, commitFn)
+		return
+	}
+	if b.syncCanceled.Load() {
 		return
 	}
 	if b.peekSyncFatal() != nil {
@@ -930,7 +964,7 @@ func (b *Bulk) processBatchPipelined(
 	// During graceful stop or rebalance (forceCommit), drain synchronously so
 	// stragglers finish and ack before checkpoint save or vBucket release.
 	// During stop/close, use DrainErr so go-dcp's cleanupOnce finishes cleanly.
-	if b.forceCommit.Load() {
+	if b.isForceCommit() {
 		if b.isStopping() || b.isClosed() {
 			_ = b.DrainErr()
 		} else {
@@ -1129,7 +1163,7 @@ func (b *Bulk) commitAfterAck(commitFn func()) {
 	if commit == nil {
 		return
 	}
-	if b.batchCommitTicker == nil || b.forceCommit.Load() {
+	if b.batchCommitTicker == nil || b.isForceCommit() {
 		b.runCommitLocked(commit)
 		return
 	}
@@ -1277,7 +1311,9 @@ func (b *Bulk) Close() {
 		b.loopsWG.Wait()
 
 		fatal := b.DrainErr()
-		hadCanceled := (b.pipeline != nil && b.pipeline.wasCanceled()) || b.requestContext().Err() != nil
+		hadCanceled := (b.pipeline != nil && b.pipeline.wasCanceled()) ||
+			b.syncCanceled.Load() ||
+			b.requestContext().Err() != nil
 		b.flushMessagesForClose(fatal != nil || hadCanceled || b.hasFatalErr())
 	})
 }
@@ -1343,7 +1379,9 @@ func (b *Bulk) flushLocked() (ok bool) {
 		if !b.isStopping() && !b.isClosed() {
 			panic(r)
 		}
-		if err, isErr := r.(error); !isErr || !errors.Is(err, context.Canceled) {
+		if err, isErr := r.(error); isErr && b.isShutdownPanic(err) {
+			b.syncCanceled.Store(true)
+		} else {
 			logger.Log.Error("bulk flush failed during shutdown", "error", r)
 			b.recordSyncFatal(r)
 		}
@@ -1356,7 +1394,8 @@ func (b *Bulk) flushLocked() (ok bool) {
 		})
 	}
 	err := b.bulkRequest()
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, errShutdownCanceled) {
+		b.syncCanceled.Store(true)
 		return false
 	}
 	if err != nil && b.sinkResponseHandler == nil {
@@ -1405,7 +1444,7 @@ func (b *Bulk) CheckAndCommit() {
 	}
 	b.commitMu.Lock()
 	defer b.commitMu.Unlock()
-	if b.batchCommitTicker == nil || b.forceCommit.Load() {
+	if b.batchCommitTicker == nil || b.isForceCommit() {
 		b.hasUncommittedAcks.Store(false)
 		b.dcpCheckpointCommit()
 		return
@@ -2221,7 +2260,7 @@ func (b *Bulk) bulkRequestMultiCluster(items []*dcpElasticsearch.BatchItem) erro
 			defer func() {
 				if r := recover(); r != nil {
 					panicMu.Lock()
-					if firstPanic == nil {
+					if firstPanic == nil || (b.isShutdownPanicVal(firstPanic) && !b.isShutdownPanicVal(r)) {
 						firstPanic = r
 					}
 					panicMu.Unlock()

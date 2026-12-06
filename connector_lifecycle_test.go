@@ -394,12 +394,12 @@ func TestConnector_ShutdownHookArmsTimerAndBatchMapperIsolationAndStartRePanicsF
 		t.Fatal(err)
 	}
 	defer bShut.Close()
-	bShut.SetStopping(true)
-	bShut.SetForceCommit(true)
+	bShut.MarkShuttingDown()
 	ehShut := &DcpEventHandler{bulk: bShut, isShuttingDown: shutting.Load}
 	ehShut.BeforeStreamStart()
-	if !bShut.IsStopping() {
-		t.Fatal("BeforeStreamStart cleared stopping flag while connector shutdown was active")
+	ehShut.AfterRebalanceEnd()
+	if !bShut.IsStopping() || !bShut.IsShuttingDown() {
+		t.Fatal("lifecycle hooks cleared shutdown/stopping flag while connector shutdown was active")
 	}
 }
 

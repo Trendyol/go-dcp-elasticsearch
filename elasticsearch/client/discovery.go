@@ -202,11 +202,11 @@ func isAllowedDiscoveredAddr(addr netip.Addr, allowLinkLocal, allowLoopback bool
 	if u.IsUnspecified() || u.IsMulticast() || u == ipv4BroadcastAddr {
 		return false
 	}
-	// Reject RFC 1122 "this network" 0.0.0.0/8 unconditionally.
-	if u.Is4() && u.As4()[0] == 0 {
+	// Reject RFC 1122 "this network" 0.0.0.0/8 and non-link-local cloud IMDS endpoints unconditionally.
+	if (u.Is4() && u.As4()[0] == 0) || u == awsIMDSv6Addr || u == alibabaMetadataAddr {
 		return false
 	}
-	if !allowLinkLocal && (isLinkLocalAddr(u) || u == awsIMDSv6Addr || u == alibabaMetadataAddr) {
+	if !allowLinkLocal && isLinkLocalAddr(u) {
 		return false
 	}
 	if !allowLoopback && u.IsLoopback() {
@@ -786,7 +786,7 @@ func parsePublishAddress(raw string, allowLinkLocal, allowLoopback bool) string 
 	if !isValidRFC1123Hostname(hostLower) {
 		return ""
 	}
-	if (!allowLoopback && isLocalhostName(hostLower)) || (!allowLinkLocal && isCloudMetadataHost(hostLower)) {
+	if (!allowLoopback && isLocalhostName(hostLower)) || isCloudMetadataHost(hostLower) {
 		return ""
 	}
 	return net.JoinHostPort(hostLower, strconv.Itoa(port))

@@ -280,9 +280,9 @@ a copy of the default cluster's** resolved retry settings. A transient failure i
 produced it.
 
 When retry is enabled on a cluster, client-level retries are disabled only on bulk endpoints (`Bulk`, `BulkWithContext`,
-`BulkSlices`, and `BulkSlicesOnce`) for that cluster so selective bulk retry/backoff behavior is governed in one place,
-while non-bulk calls sharing the client (such as `RejectionLogSinkResponseHandler` or mapper lookups) retain client
-retry and failover semantics.
+and `BulkSlices`; `BulkSlicesOnce` is always single-attempt) for that cluster so selective bulk retry/backoff behavior is
+governed in one place, while non-bulk calls sharing the client (such as `RejectionLogSinkResponseHandler` or mapper
+lookups) retain client retry and failover semantics.
 
 ```yaml
 elasticsearch:

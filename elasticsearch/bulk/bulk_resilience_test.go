@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -678,6 +679,175 @@ func TestBulk_AddActionsByteChunkingAndEmptyPendingAcksAndFullDetach(t *testing.
 	pVal, wasCanceled := bSlot.executeSlotSafe(slot)
 	if pVal != nil || !wasCanceled {
 		t.Fatalf("expected canceled=true, panicVal=nil on shutdown context.Canceled panic; got pVal=%v canceled=%t", pVal, wasCanceled)
+	}
+}
+
+func TestBulk_NonShutdownContextCanceledTreatedAsFailureAndMultiClusterPanicPriority(t *testing.T) {
+	stCanceled := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return nil, context.Canceled
+	}}
+	mkCfg := func(concurrent int) *config.Config {
+		return &config.Config{Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         10,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      concurrent,
+			MaxRetries:             1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		}}
+	}
+	mapOne := func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{
+			document.NewIndexAction([]byte("k1"), []byte(`{}`), nil),
+		}
+	}
+
+	// Sync mode without handler: bare context.Canceled while running must panic immediately.
+	bSyncNoH, err := NewBulk(mkCfg(1), nil, map[string]*client.Client{"": esClientWithTransport(t, stCanceled)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bSyncNoH.Close()
+	assertBulkPanics(t, func() { bSyncNoH.ProcessBatch(1, mapOne, nil, nil) })
+
+	// Pipelined mode without handler: bare context.Canceled while running must latch fatalErr and panic on Drain().
+	bPipeNoH, err := NewBulk(mkCfg(2), nil, map[string]*client.Client{"": esClientWithTransport(t, stCanceled)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bPipeNoH.Close()
+	bPipeNoH.ProcessBatch(1, mapOne, nil, nil)
+	assertBulkPanics(t, bPipeNoH.Drain)
+	if bPipeNoH.pipeline.wasCanceled() {
+		t.Fatal("non-shutdown context.Canceled must not latch pipeline.canceled")
+	}
+
+	// With SinkResponseHandler (sync & pipelined): invokes OnError, OnAfterBulk, and Ack() without stalling.
+	for _, conc := range []int{1, 2} {
+		var afterCalled, ackCalled atomic.Int32
+		rec := &afterTrackingHandler{onAfter: func() { afterCalled.Add(1) }}
+		bWithH, bErr := NewBulk(mkCfg(conc), nil, map[string]*client.Client{"": esClientWithTransport(t, stCanceled)}, rec)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		bWithH.ProcessBatch(1, mapOne, func() { ackCalled.Add(1) }, nil)
+		bWithH.Drain()
+		if len(rec.errored) != 1 || afterCalled.Load() != 1 || ackCalled.Load() != 1 {
+			bWithH.Close()
+			t.Fatalf(
+				"conc=%d: expected OnError=1 OnAfterBulk=1 Ack=1, got err=%d after=%d ack=%d",
+				conc, len(rec.errored), afterCalled.Load(), ackCalled.Load(),
+			)
+		}
+		bWithH.Close()
+	}
+
+	// MarkShuttingDown latches stopping and forceCommit monotonically against SetStopping(false)/SetForceCommit(false).
+	bShut, err := NewBulk(mkCfg(1), nil, map[string]*client.Client{"": esClientWithTransport(t, stCanceled)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bShut.Close()
+	bShut.MarkShuttingDown()
+	bShut.SetStopping(false)
+	bShut.SetForceCommit(false)
+	if !bShut.IsShuttingDown() || !bShut.IsStopping() || !bShut.isForceCommit() {
+		t.Fatal("MarkShuttingDown must remain latched across SetStopping(false) and SetForceCommit(false)")
+	}
+
+	// Sync-mode shutdown cancellation latches syncCanceled so subsequent batches do not ack past it.
+	bSyncCancel, err := NewBulk(mkCfg(1), nil, map[string]*client.Client{"": esClientWithTransport(t, stCanceled)}, &recordingHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bSyncCancel.Close()
+	bSyncCancel.SetStopping(true)
+	var ack1, ack2 atomic.Int32
+	bSyncCancel.ProcessBatch(1, mapOne, func() { ack1.Add(1) }, nil)
+	bSyncCancel.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", nil
+	}, func() { ack2.Add(1) }, nil)
+	if ack1.Load() != 0 || ack2.Load() != 0 || !bSyncCancel.syncCanceled.Load() {
+		t.Fatalf("expected syncCanceled latched and zero acks, got ack1=%d ack2=%d canceled=%t",
+			ack1.Load(), ack2.Load(), bSyncCancel.syncCanceled.Load())
+	}
+
+	// During stopping (before Close/Cancel), a bare context.Canceled panic from OnError is recorded as syncFatal.
+	st400 := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return jsonResp(http.StatusBadRequest, `{"error":"bad"}`), nil
+	}}
+	bStopPanic, err := NewBulk(
+		mkCfg(1),
+		nil,
+		map[string]*client.Client{"": esClientWithTransport(t, st400)},
+		&callbackHandler{onError: func(_ *elasticsearch.SinkResponseHandlerContext) { panic(context.Canceled) }},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bStopPanic.Close()
+	bStopPanic.SetStopping(true)
+	bStopPanic.ProcessBatch(1, mapOne, nil, nil)
+	if bStopPanic.DrainErr() == nil {
+		t.Fatal("expected bare context.Canceled panic before reqCtx cancel to record syncFatal")
+	}
+
+	// bulkRequestMultiCluster prefers a real fatal panic over a shutdown context.Canceled panic.
+	cancelPanicked := make(chan struct{})
+	realErr := errors.New("cluster-b-fatal")
+	mcHandler := &callbackHandler{onError: func(ctx *elasticsearch.SinkResponseHandlerContext) {
+		if ctx.Action.ClusterKey == "" {
+			close(cancelPanicked)
+			panic(context.Canceled)
+		}
+		<-cancelPanicked
+		time.Sleep(10 * time.Millisecond)
+		panic(realErr)
+	}}
+	mcCfg := &config.Config{Elasticsearch: config.Elasticsearch{
+		BatchSizeLimit:         10,
+		BatchByteSizeLimit:     "10mb",
+		BatchTickerDuration:    time.Hour,
+		ConcurrentRequest:      1,
+		MaxRetries:             1,
+		CollectionIndexMapping: map[string]string{"_default": "idx"},
+		Clusters: map[string]config.Elasticsearch{
+			"secondary": {Urls: []string{"http://es2:9200"}},
+		},
+	}}
+	bMC, err := NewBulk(mcCfg, nil, map[string]*client.Client{
+		"":          esClientWithTransport(t, st400),
+		"secondary": esClientWithTransport(t, st400),
+	}, mcHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bMC.Close()
+	bMC.closing.Store(true)
+	a1 := document.NewIndexActionWithIndexName("idx", []byte("1"), []byte(`{}`), nil)
+	a2 := document.NewIndexActionWithIndexName("idx", []byte("2"), []byte(`{}`), nil)
+	a2.ClusterKey = "secondary"
+	var mcPanic any
+	func() {
+		defer func() { mcPanic = recover() }()
+		_ = bMC.bulkRequestMultiCluster([]*elasticsearch.BatchItem{
+			{Action: &a1, Bytes: []byte("{}\n{}\n")},
+			{Action: &a2, Bytes: []byte("{}\n{}\n")},
+		})
+	}()
+	if mcErr, ok := mcPanic.(error); !ok || !errors.Is(mcErr, realErr) {
+		t.Fatalf("expected non-cancellation panic %v to win over shutdown cancel panic, got %v", realErr, mcPanic)
+	}
+}
+
+type afterTrackingHandler struct {
+	recordingHandler
+	onAfter func()
+}
+
+func (h *afterTrackingHandler) OnAfterBulk(_ *elasticsearch.SinkResponseHandlerBulkContext) {
+	if h.onAfter != nil {
+		h.onAfter()
 	}
 }
 

@@ -144,7 +144,7 @@ func (c *connector) Start() {
 		c.stopCommitWaiter()
 		var fatal any
 		if c.bulk != nil {
-			c.bulk.SetStopping(true)
+			c.bulk.MarkShuttingDown()
 			c.bulk.Close()
 			fatal = c.bulk.TakeFatalErr()
 		}
@@ -201,7 +201,7 @@ func (c *connector) beginShutdown() {
 	c.shuttingDown.Store(true)
 	c.stopCommitWaiter()
 	if c.bulk != nil {
-		c.bulk.SetStopping(true)
+		c.bulk.MarkShuttingDown()
 	}
 	c.armShutdownDrainTimer()
 }

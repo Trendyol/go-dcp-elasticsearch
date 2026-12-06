@@ -76,7 +76,7 @@ func (crh *RejectionLogSinkResponseHandler) OnInit(ctx *SinkResponseHandlerInitC
 		if resp == nil || resp.IsError() {
 			// Concurrent replica startup can race on index creation; treat already-exists as benign.
 			if resp != nil && resp.StatusCode == http.StatusBadRequest &&
-				strings.Contains(resp.String(), "resource_already_exists_exception") {
+				strings.Contains(resp.Preview(maxRejectionLogRespPreviewBytes), "resource_already_exists_exception") {
 				return
 			}
 			statusErr := fmt.Errorf("rejection log index create failed: %s", formatRejectionLogResponse(resp))

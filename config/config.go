@@ -203,7 +203,7 @@ func isHardURLStopByte(c byte) bool {
 		return true
 	}
 	switch c {
-	case '"', '`', '<', '>', '|':
+	case '"', '`', '<', '>', '|', '}':
 		return true
 	default:
 		return false
@@ -212,30 +212,33 @@ func isHardURLStopByte(c byte) bool {
 
 func isSoftURLStopByte(c byte) bool {
 	switch c {
-	case ',', '\'', ')', '}':
+	case ',', '\'', ')':
 		return true
 	default:
 		return false
 	}
 }
 
-// hasAuthorityAtAhead reports whether an unescaped '@' appears after idx before any
-// hard URL boundary or another "://" scheme separator, allowing RFC 3986 userinfo
-// sub-delims (',', '\”, ')') inside passwords to remain part of the URL token.
-func hasAuthorityAtAhead(text string, idx int) bool {
-	for i := idx + 1; i < len(text); i++ {
+// findLastAuthorityAt returns the index of the last '@' starting at or after from
+// before any hard URL boundary or another "://" scheme separator, or -1 if none.
+// Allowing RFC 3986 userinfo sub-delims (comma, single quote, and closing paren)
+// inside passwords while scanning at most once per URL token keeps
+// SanitizeURLCredentialsInText O(N).
+func findLastAuthorityAt(text string, from int) int {
+	lastAt := -1
+	for i := from; i < len(text); i++ {
 		c := text[i]
 		if isHardURLStopByte(c) {
-			return false
-		}
-		if c == '@' {
-			return true
+			break
 		}
 		if c == ':' && i+2 < len(text) && text[i+1] == '/' && text[i+2] == '/' {
-			return false
+			break
+		}
+		if c == '@' {
+			lastAt = i
 		}
 	}
-	return false
+	return lastAt
 }
 
 func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end int, ok bool) {
@@ -245,13 +248,19 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 	}
 	end = sep + 3
 	bracketDepth := 0
+	lastAt := -2
 	for end < len(text) {
 		c := text[end]
 		if isHardURLStopByte(c) {
 			break
 		}
-		if isSoftURLStopByte(c) && !hasAuthorityAtAhead(text, end) {
-			break
+		if isSoftURLStopByte(c) {
+			if lastAt == -2 {
+				lastAt = findLastAuthorityAt(text, end+1)
+			}
+			if end >= lastAt {
+				break
+			}
 		}
 		if c == '[' {
 			bracketDepth++
@@ -264,9 +273,15 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 		end++
 	}
 	tokenEnd = end
-	// Preserve escaping backslash right before '"' in %q-formatted Go error strings.
-	if tokenEnd > sep+3 && end < len(text) && text[end] == '"' && text[tokenEnd-1] == '\\' {
-		tokenEnd--
+	// Preserve an unescaped trailing backslash before '"' in %q-formatted Go error strings.
+	if tokenEnd > sep+3 && end < len(text) && text[end] == '"' {
+		backslashes := 0
+		for i := tokenEnd - 1; i >= sep+3 && text[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 1 {
+			tokenEnd--
+		}
 	}
 	for tokenEnd > sep+3 {
 		last := text[tokenEnd-1]

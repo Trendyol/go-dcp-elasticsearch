@@ -48,8 +48,9 @@ func buildTLSConfig(cfg *config.TLS) (*tls.Config, error) {
 }
 
 var (
-	pemBeginMarker = []byte("-----BEGIN ")
-	pemEndMarker   = []byte("-----END ")
+	pemDashRun   = []byte("---")
+	pemBeginWord = []byte("BEGIN")
+	pemEndWord   = []byte("END")
 )
 
 func trimPEMLeadingCommentsAndSpace(data []byte) []byte {
@@ -66,6 +67,30 @@ func trimPEMLeadingCommentsAndSpace(data []byte) []byte {
 	}
 }
 
+func hasMalformedPEMPrefix(prefix []byte) bool {
+	for len(prefix) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(prefix, '\n'); nl >= 0 {
+			line = prefix[:nl]
+			prefix = prefix[nl+1:]
+		} else {
+			line = prefix
+			prefix = nil
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		if bytes.Contains(trimmed, pemDashRun) {
+			upper := bytes.ToUpper(trimmed)
+			if bytes.Contains(upper, pemBeginWord) || bytes.Contains(upper, pemEndWord) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func parseCACertPool(pemBytes []byte) (*x509.CertPool, error) {
 	caPool := x509.NewCertPool()
 	rest := trimPEMLeadingCommentsAndSpace(pemBytes)
@@ -76,9 +101,11 @@ func parseCACertPool(pemBytes []byte) (*x509.CertPool, error) {
 			return nil, errors.New("failed to append CA cert: invalid PEM data")
 		}
 		// pem.Decode silently skips malformed leading/middle PEM blocks when a valid
-		// block follows; verify the consumed slice held exactly one BEGIN/END pair.
+		// block follows; reject any non-comment prefix lines containing PEM markers.
 		consumed := rest[:len(rest)-len(nextRest)]
-		if bytes.Count(consumed, pemBeginMarker) != 1 || bytes.Count(consumed, pemEndMarker) != 1 {
+		beginHeader := []byte("-----BEGIN " + block.Type + "-----")
+		beginIdx := bytes.LastIndex(consumed, beginHeader)
+		if beginIdx < 0 || hasMalformedPEMPrefix(consumed[:beginIdx]) {
 			return nil, errors.New("failed to append CA cert: malformed PEM block in CA bundle")
 		}
 		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {

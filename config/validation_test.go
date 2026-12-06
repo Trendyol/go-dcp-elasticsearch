@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +152,25 @@ func TestTLS_JSONRedactionAndStringLogValue(t *testing.T) {
 	}
 	if got := SanitizeURLCredentialsInText(`\"http://host:9200?token=secret\"`); !strings.HasSuffix(got, `\"`) || strings.Contains(got, "secret") {
 		t.Fatalf("escaped closing quote corrupted: %q", got)
+	}
+	// Even trailing backslashes before closing quote must not escape the closing '"'.
+	quotedBackslash := strconv.Quote(`http://host:9200?token=abc\`)
+	if got := SanitizeURLCredentialsInText(quotedBackslash); got != `"http://host:9200?token=*****"` {
+		t.Fatalf("even-backslash quoted URL corrupted: got %s", got)
+	}
+	// '}' is a hard boundary so adjacent structured fields/emails are not over-redacted.
+	braced := `{url:https://es.example.com:9200},owner=alice@example.com`
+	if got := SanitizeURLCredentialsInText(braced); got != braced {
+		t.Fatalf("braced URL over-redacted: got %q, want %q", got, braced)
+	}
+	// Long runs of soft-stop bytes before '@' must complete in linear O(N) time.
+	crafted := "http://" + strings.Repeat(",", 200_000) + "@es.local:9200"
+	start := time.Now()
+	if got := SanitizeURLCredentialsInText(crafted); got != "http://*****@es.local:9200" {
+		t.Fatalf("unexpected redaction of soft-stop run: %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("SanitizeURLCredentialsInText exceeded linear budget on soft-stop run: %v", elapsed)
 	}
 }
 
