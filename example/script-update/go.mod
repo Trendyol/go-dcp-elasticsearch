@@ -7,7 +7,7 @@ toolchain go1.26.11
 replace github.com/Trendyol/go-dcp-elasticsearch => ./../..
 
 require (
-	github.com/Trendyol/go-dcp v1.4.2
+	github.com/Trendyol/go-dcp v1.4.3
 	github.com/Trendyol/go-dcp-elasticsearch v0.0.0
 )
 

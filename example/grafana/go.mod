@@ -9,7 +9,7 @@ replace github.com/Trendyol/go-dcp-elasticsearch => ./../..
 require github.com/Trendyol/go-dcp-elasticsearch v0.0.0
 
 require (
-	github.com/Trendyol/go-dcp v1.4.2
+	github.com/Trendyol/go-dcp v1.4.3
 	github.com/couchbase/gocb/v2 v2.9.1
 )
 
