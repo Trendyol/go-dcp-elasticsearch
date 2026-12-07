@@ -4,7 +4,7 @@ Go implementation of
 the [Elasticsearch Connect Couchbase](https://github.com/couchbase/couchbase-elasticsearch-connector).
 
 **Go Dcp Elasticsearch** streams documents from Couchbase Database Change Protocol (DCP) using
-[`go-dcp`](https://github.com/Trendyol/go-dcp) (`v1.4.2`, Go `1.26`) and writes them to Elasticsearch indexes in near
+[`go-dcp`](https://github.com/Trendyol/go-dcp) (`v1.4.3`, Go `1.26`) and writes them to Elasticsearch indexes in near
 real-time. See the [tutorial docs](docs/index.md) for a chapter-by-chapter walkthrough, or the
 [Java CBES migration guide](docs/09_migration_from_java_cbes_.md) if upgrading from the official Java connector.
 
@@ -316,7 +316,9 @@ elasticsearch:
 | `cbgo_elasticsearch_connector_action_skipped_total`                  | Total Elasticsearch actions skipped via `BatchItem.MarkSkipped()` in `OnBeforeBulk`. | N/A | Counter |
 
 All DCP-related metrics from [`go-dcp`](https://github.com/Trendyol/go-dcp#exposed-metrics) are automatically registered
-alongside the connector metrics. Additional custom collectors can be attached via `SetMetricCollectors(...)`.
+alongside the connector metrics, and process-global `prometheus.DefaultGatherer` metrics (e.g., `promauto.New*`) are
+merged once per scrape with duplicate family names skipped. Additional per-instance collectors (automatically labeled
+with `bucket`/`group`/`metric.labels`) can be attached via `SetMetricCollectors(...)`.
 
 ## Grafana Metric Dashboard
 

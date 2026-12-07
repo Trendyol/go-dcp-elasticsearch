@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
-	github.com/Trendyol/go-dcp v1.4.2
+	github.com/Trendyol/go-dcp v1.4.3
 	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/json-iterator/go v1.1.12
 	github.com/prometheus/client_golang v1.25.0
