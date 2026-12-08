@@ -38,9 +38,9 @@ func (h *DcpEventHandler) BeforeRebalanceStart() {
 	if h == nil || h.bulk == nil {
 		return
 	}
-	// Force synchronous draining and commits during incremental rebalance so no
-	// async ES writes remain in flight after vBuckets are released to another pod
-	// and manual checkpoints are not dropped before eviction.
+	// Force synchronous draining during incremental rebalance so no async ES writes
+	// remain in flight and all batch.Ack() calls finish before go-dcp saves auto
+	// checkpoints or evicts vBuckets (and manual commits are flushed promptly).
 	h.bulk.SetForceCommit(true)
 	h.drainAndCommitRebalance()
 }
@@ -87,7 +87,8 @@ func (h *DcpEventHandler) BeforeStreamStop() {
 	// BatchConsumer flushes buffered items prior to this hook and may flush
 	// drained stragglers during finalizeBatchConsumerOnClose; force-commit
 	// plus non-panicking Drain guarantees in-flight bulk requests complete and
-	// acknowledged offsets are persisted without aborting go-dcp cleanupOnce.
+	// call batch.Ack() before checkpoint save without aborting go-dcp cleanupOnce.
+	// FlushPendingCommit persists any remaining manual-mode acks (no-op in auto mode).
 	// Any latched fatal async error stays available for connector.Start() to re-panic.
 	h.bulk.SetStopping(true)
 	h.bulk.SetForceCommit(true)

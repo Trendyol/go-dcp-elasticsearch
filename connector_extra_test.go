@@ -209,11 +209,9 @@ func TestConnector_StartCloseGetDcpClientAndEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tick := 10 * time.Millisecond
 	cfg := &config.Config{
 		Elasticsearch: config.Elasticsearch{
-			BatchTickerDuration:       time.Hour,
-			BatchCommitTickerDuration: &tick,
+			BatchTickerDuration: time.Hour,
 		},
 	}
 	b, err := bulk.NewBulk(cfg, sd.Commit, map[string]*client.Client{"": es}, nil)

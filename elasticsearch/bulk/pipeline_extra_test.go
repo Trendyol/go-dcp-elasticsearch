@@ -95,11 +95,19 @@ func TestPipeline_SubmitSkippedIdleAndFatalErrorPaths(t *testing.T) {
 
 	b := newPipelineTestBulk(t, srv.URL, 10, 2)
 
-	// Idle submitSkipped acknowledges and commits immediately.
+	// Idle submitSkipped acknowledges immediately without committing in default auto mode.
 	var acked, committed atomic.Int32
 	b.pipeline.submitSkipped(b, func() { acked.Add(1) }, func() { committed.Add(1) }, false)
-	if acked.Load() != 1 || committed.Load() != 1 {
-		t.Fatalf("expected immediate ack+commit when idle, got ack=%d commit=%d", acked.Load(), committed.Load())
+	if acked.Load() != 1 || committed.Load() != 0 {
+		t.Fatalf("expected immediate ack and 0 commits in auto mode when idle, got ack=%d commit=%d", acked.Load(), committed.Load())
+	}
+
+	// In manual mode, idle submitSkipped acknowledges and commits immediately.
+	bManual := newPipelineTestBulkWithCheckpoint(t, srv.URL, 10, 2, "manual")
+	var mAcked, mCommitted atomic.Int32
+	bManual.pipeline.submitSkipped(bManual, func() { mAcked.Add(1) }, func() { mCommitted.Add(1) }, false)
+	if mAcked.Load() != 1 || mCommitted.Load() != 1 {
+		t.Fatalf("expected immediate ack+commit in manual mode when idle, got ack=%d commit=%d", mAcked.Load(), mCommitted.Load())
 	}
 
 	// Trigger fatal error in background slot, then wait until fatalErr is recorded.

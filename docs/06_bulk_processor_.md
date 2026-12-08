@@ -15,7 +15,6 @@ at-least-once offset acknowledgment and checkpoint commits.
 | `batchTickerDuration` | `1s` | Max wait before flushing a partially filled micro-batch (`BatchConfig.FlushInterval` in `go-dcp`). |
 | `batchByteSizeLimit` | `10mb` | Max byte size per bulk request (integer bytes or string like `"10mb"`). |
 | `concurrentRequest` | `4` | Max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`). Each request carries up to full `batchSizeLimit` / `batchByteSizeLimit`. Set `1` for zero-goroutine synchronous mode. |
-| `batchCommitTickerDuration` | `5s` | Periodic asynchronous checkpoint commit interval driven by `StartCommitLoop()`. Set `0s` explicitly to commit synchronously after every flushed batch. Always force-flushed on rebalance start / stream stop. |
 | `maxRetries` | `math.MaxInt` | Per-request retry limit for `io.ErrUnexpectedEOF` (and ES client transport retries) when `retry.enabled` is `false`. |
 | `retry.*` | disabled | Optional per-cluster selective retry layer (see [Selective Retry Layer](#selective-retry-layer)). |
 
@@ -37,7 +36,8 @@ allocation, timers, and rebalance discard (`DiscardVBuckets` / `DiscardAllBuffer
     extra goroutines.
 * **Ordering & at-least-once guarantee:** `ackFn()` (`batch.Ack()`) runs in **strict FIFO order** and **only after**
   all Elasticsearch bulk requests for that batch (and all earlier batches) succeed (or are handled by
-  `SinkResponseHandler`), followed by `commitAfterAck(commitFn)`.
+  `SinkResponseHandler`), followed by `commitAfterAck(commitFn)` (which commits synchronously only when `checkpoint.type`
+  is `"manual"`; in default `"auto"` mode `go-dcp` owns checkpoint persistence).
   * In synchronous mode (`concurrentRequest <= 1`), an unhandled bulk failure resets the batch, releases `flushLock` via
     `defer`, logs the error, and panics immediately — zero acks and zero commits occur.
   * In pipelined mode (`concurrentRequest > 1`), `executeSlotSafe` recovers any panic into `pipeline.fatalErr`, marks
@@ -142,13 +142,12 @@ Implemented across `elasticsearch/bulk/bulk.go` and `elasticsearch/bulk/retry.go
 
 ## Background Loops, Locking & Clean Shutdown
 
-* **`StartCommitLoop()`** *(used by the connector whenever `BatchCommitTickerDuration > 0`)*: Selects on `stopCh` and
-  `batchCommitTicker.C` (`FlushPendingCommit()`). While running (`commitLoopRunning`), `commitAfterAck` only sets
-  `hasUncommittedAcks = true` so checkpoint KV writes never stall the ES bulk hot path.
 * **`StartBulk()`** *(exported compatibility helper for direct `AddActions` callers)*: Lazily creates `batchTicker`
   under `flushLock` (returning immediately if `stopCh` is already closed) and stops it via `defer` on exit.
-* **`SetForceCommit(bool)`**: Forces `commitAfterAck` and `CheckAndCommit` to commit immediately regardless of
-  `batchCommitTicker` (used during `BeforeRebalanceStart`, `BeforeRebalanceEnd`, and `BeforeStreamStop`).
+* **`SetForceCommit(bool)`**: Forces `processBatchPipelined` to drain synchronously (`Drain()` / `DrainErr()`) during
+  `BeforeRebalanceStart`, `BeforeRebalanceEnd`, and `BeforeStreamStop` in both `auto` and `manual` checkpoint modes so
+  all in-flight requests finish and call `batch.Ack()` before `go-dcp` saves checkpoints or releases vBuckets.
+* **`FlushPendingCommit()`**: Persists any pending manual-mode acknowledgments under `commitMu` (no-op in `auto` mode).
 * **Panic-safe locking:** `addActionsUnderLock`, `flushPendingUnderLock`, `enqueueBatchActions`, `flushMessagesForClose`,
   and `runCommitLocked` all use `defer` unlocks so panics in `flushLocked()`, `prepareActionLocked()`, or `commit()`
   never deadlock `Close()`.
@@ -187,7 +186,7 @@ sequenceDiagram
         Bulk->>Handler: OnAfterBulk(BatchItems)
         Note over Bulk: Recycle slot, release activeKeys, drain ready pendingAcks in FIFO order
         Bulk->>GoDCP: batch.Ack()
-        Bulk->>GoDCP: batch.Commit() (immediate, forceCommit, or commit ticker)
+        Bulk->>GoDCP: batch.Commit() (only when checkpoint.type is "manual")
     end
 ```
 

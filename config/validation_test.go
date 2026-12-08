@@ -193,12 +193,12 @@ func TestConfig_CloneAndRetrySliceIsolation(t *testing.T) {
 	mc := 16
 	orig := &Config{
 		Elasticsearch: Elasticsearch{
-			Urls:                      []string{"https://es1:9200"},
-			CollectionIndexMapping:    map[string]string{"_default": "idx"},
-			BatchCommitTickerDuration: &tick,
-			MaxConnsPerHost:           &mc,
-			Retry:                     &Retry{Enabled: true, RetryOnStatus: []int{429, 503}},
-			TLS:                       &TLS{Key: []byte("k1"), Cert: []byte("c1")},
+			Urls:                   []string{"https://es1:9200"},
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+			ReadTimeout:            &tick,
+			MaxConnsPerHost:        &mc,
+			Retry:                  &Retry{Enabled: true, RetryOnStatus: []int{429, 503}},
+			TLS:                    &TLS{Key: []byte("k1"), Cert: []byte("c1")},
 			Clusters: map[string]Elasticsearch{
 				"analytics": {Urls: []string{"https://es2:9200"}},
 			},
@@ -209,14 +209,14 @@ func TestConfig_CloneAndRetrySliceIsolation(t *testing.T) {
 	cloned.ApplyDefaults()
 	cloned.Elasticsearch.Urls[0] = "https://mutated:9200"
 	cloned.Elasticsearch.CollectionIndexMapping["_default"] = "mutated"
-	*cloned.Elasticsearch.BatchCommitTickerDuration = 99 * time.Second
+	*cloned.Elasticsearch.ReadTimeout = 99 * time.Second
 	*cloned.Elasticsearch.MaxConnsPerHost = 999
 	cloned.Elasticsearch.Retry.RetryOnStatus[0] = 502
 	cloned.Elasticsearch.TLS.Key[0] = 'X'
 
 	if orig.Elasticsearch.Urls[0] != "https://es1:9200" ||
 		orig.Elasticsearch.CollectionIndexMapping["_default"] != "idx" ||
-		*orig.Elasticsearch.BatchCommitTickerDuration != 2*time.Second ||
+		*orig.Elasticsearch.ReadTimeout != 2*time.Second ||
 		*orig.Elasticsearch.MaxConnsPerHost != 16 ||
 		orig.Elasticsearch.Retry.RetryOnStatus[0] != 429 ||
 		orig.Elasticsearch.TLS.Key[0] != 'k' {
@@ -269,7 +269,7 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 		{"nan_byte_limit", func(c *Config) { c.Elasticsearch.BatchByteSizeLimit = math.NaN() }},
 		{"huge_byte_limit", func(c *Config) { c.Elasticsearch.BatchByteSizeLimit = "2gb" }},
 		{"neg_ticker", func(c *Config) { c.Elasticsearch.BatchTickerDuration = -time.Second }},
-		{"neg_commit_ticker", func(c *Config) { c.Elasticsearch.BatchCommitTickerDuration = &negDur }},
+		{"bad_checkpoint_type", func(c *Config) { c.Dcp.Checkpoint.Type = "bogus" }},
 		{"neg_concurrent", func(c *Config) { c.Elasticsearch.ConcurrentRequest = -1 }},
 		{"huge_concurrent", func(c *Config) { c.Elasticsearch.ConcurrentRequest = math.MaxInt }},
 		{"neg_max_retries", func(c *Config) { c.Elasticsearch.MaxRetries = -1 }},
@@ -389,5 +389,28 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 	badZoneCfg.Elasticsearch.Urls = []string{"http://[fe80::1%25a%25b]:9200"}
 	if err := badZoneCfg.Validate(); err == nil {
 		t.Fatal("expected error for embedded %25 inside IPv6 zone ID")
+	}
+
+	// checkpoint.type accepts "", "auto", and "manual" (case-insensitive, trimmed).
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", "auto"},
+		{"   ", "auto"},
+		{"auto", "auto"},
+		{" AUTO ", "auto"},
+		{"manual", "manual"},
+		{" MaNuAl ", "manual"},
+	} {
+		got, err := NormalizeCheckpointType(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeCheckpointType(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+		c := base()
+		c.Dcp.Checkpoint.Type = tc.raw
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Validate() rejected checkpoint.type=%q: %v", tc.raw, err)
+		}
 	}
 }

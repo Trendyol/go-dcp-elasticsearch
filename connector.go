@@ -76,8 +76,6 @@ type connector struct {
 	sinkResponseHandler  dcpElasticsearch.SinkResponseHandler
 	tracerComponent      atomic.Pointer[tracing.TracerComponent]
 	stateMu              sync.Mutex
-	commitStopCh         chan struct{}
-	commitDoneCh         chan struct{}
 	shutdownDrainTimeout time.Duration
 	drainTimerMu         sync.Mutex
 	drainTimer           *time.Timer
@@ -87,24 +85,6 @@ type connector struct {
 	shuttingDown         atomic.Bool
 	started              bool
 	closing              bool
-}
-
-func (c *connector) runCommitLoopWhenReady(stopCh, doneCh chan struct{}) {
-	defer close(doneCh)
-	if readyCh := c.dcp.WaitUntilReady(); readyCh != nil {
-		select {
-		case <-readyCh:
-		case <-stopCh:
-			return
-		}
-	}
-	c.stateMu.Lock()
-	isClosing := c.closing
-	c.stateMu.Unlock()
-	if isClosing {
-		return
-	}
-	c.bulk.StartCommitLoop()
 }
 
 func (c *connector) Start() {
@@ -117,33 +97,17 @@ func (c *connector) Start() {
 		return
 	}
 	c.started = true
-	stopCh := make(chan struct{})
-	c.commitStopCh = stopCh
-	var doneCh chan struct{}
-	if c.config != nil && c.bulk != nil &&
-		c.config.Elasticsearch.BatchCommitTickerDuration != nil &&
-		*c.config.Elasticsearch.BatchCommitTickerDuration > 0 {
-		doneCh = make(chan struct{})
-		c.commitDoneCh = doneCh
-	}
 	c.stateMu.Unlock()
-
-	if doneCh != nil {
-		go c.runCommitLoopWhenReady(stopCh, doneCh)
-	}
 
 	c.tracerComponent.Store(tracing.NewTracerComponent())
 	startReturned := false
 	defer func() {
-		c.stopCommitWaiter()
+		c.markClosing()
 		var fatal any
 		if c.bulk != nil {
 			c.bulk.MarkShuttingDown()
 			c.bulk.Close()
 			fatal = c.bulk.TakeFatalErr()
-		}
-		if doneCh != nil {
-			<-doneCh
 		}
 		closeElasticsearchClients(c.esClients)
 		c.stopShutdownDrainTimer()
@@ -193,23 +157,16 @@ func (c *connector) stopShutdownDrainTimer() {
 
 func (c *connector) beginShutdown() {
 	c.shuttingDown.Store(true)
-	c.stopCommitWaiter()
+	c.markClosing()
 	if c.bulk != nil {
 		c.bulk.MarkShuttingDown()
 	}
 	c.armShutdownDrainTimer()
 }
 
-func (c *connector) stopCommitWaiter() {
+func (c *connector) markClosing() {
 	c.stateMu.Lock()
 	c.closing = true
-	if c.commitStopCh != nil {
-		select {
-		case <-c.commitStopCh:
-		default:
-			close(c.commitStopCh)
-		}
-	}
 	c.stateMu.Unlock()
 }
 
@@ -221,14 +178,6 @@ func (c *connector) Close() {
 		c.beginShutdown()
 		defer func() {
 			c.stopShutdownDrainTimer()
-
-			c.stateMu.Lock()
-			doneCh := c.commitDoneCh
-			c.stateMu.Unlock()
-			if doneCh != nil {
-				<-doneCh
-			}
-
 			closeElasticsearchClients(c.esClients)
 		}()
 
@@ -453,16 +402,8 @@ func newDcpClient(
 	return dcp.NewBatchDcp(dcpCfg, batchCfg, conn.handleBatch)
 }
 
-func validateCheckpointType(cpType string) error {
-	switch cpType {
-	case "", "manual":
-		return nil
-	case "auto":
-		logger.Log.Warn("overriding checkpoint.type=\"auto\" with \"manual\" for at-least-once Elasticsearch delivery")
-		return nil
-	default:
-		return fmt.Errorf("checkpoint.type: invalid value %q (expected \"manual\" or \"auto\")", cpType)
-	}
+func validateCheckpointType(cpType string) (string, error) {
+	return config.NormalizeCheckpointType(cpType)
 }
 
 func newConnector(cf any, opts connectorOptions) (Connector, error) {
@@ -484,13 +425,11 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateCheckpointType(cfg.Dcp.Checkpoint.Type); err != nil {
+	cpType, err := validateCheckpointType(cfg.Dcp.Checkpoint.Type)
+	if err != nil {
 		return nil, err
 	}
-
-	// go-dcp v1.4.2 clones config in GetConfig(), so Checkpoint.Type must be set
-	// before constructing the DCP client for manual checkpointing to take effect.
-	cfg.Dcp.Checkpoint.Type = "manual"
+	cfg.Dcp.Checkpoint.Type = cpType
 	dcpCfg := cfg.Dcp.Clone()
 
 	conn := &connector{

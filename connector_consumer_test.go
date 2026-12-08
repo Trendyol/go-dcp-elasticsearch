@@ -116,25 +116,21 @@ func newTestBulkAndConnector(
 	es *client.Client,
 	ack *recordingAcknowledger,
 	batchSizeLimit int,
-	commitTicker *time.Duration,
+	checkpointType string,
 	sink dcpElasticsearch.SinkResponseHandler,
 ) *connector {
 	t.Helper()
-	if commitTicker == nil {
-		zero := time.Duration(0)
-		commitTicker = &zero
-	}
 	cfg := &config.Config{
 		Elasticsearch: config.Elasticsearch{
-			Urls:                      []string{"http://localhost:9200"},
-			CollectionIndexMapping:    map[string]string{"_default": "idx-default", "orders": "idx-orders"},
-			BatchSizeLimit:            batchSizeLimit,
-			BatchTickerDuration:       time.Hour,
-			BatchCommitTickerDuration: commitTicker,
-			ConcurrentRequest:         1,
-			MaxRetries:                1,
+			Urls:                   []string{"http://localhost:9200"},
+			CollectionIndexMapping: map[string]string{"_default": "idx-default", "orders": "idx-orders"},
+			BatchSizeLimit:         batchSizeLimit,
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			MaxRetries:             1,
 		},
 	}
+	cfg.Dcp.Checkpoint.Type = checkpointType
 	cfg.ApplyDefaults()
 	b, err := bulk.NewBulk(cfg, ack.Commit, map[string]*client.Client{"": es}, sink)
 	if err != nil {
@@ -200,78 +196,90 @@ func makeExpirationEvent(vbID uint16, seqNo uint64, col, key string) *models.Exp
 }
 
 func TestConnector_HandleBatch_AtLeastOnceOrderingAndContracts(t *testing.T) {
-	ack := &recordingAcknowledger{}
-	var bulkBodies []string
-	var ackedDuringBulk int
+	for _, tc := range []struct {
+		name           string
+		checkpointType string
+		wantCommits    int
+		wantOrder      string
+	}{
+		{name: "default_auto", checkpointType: "", wantCommits: 0, wantOrder: "bulk,ack,ack,ack"},
+		{name: "explicit_auto", checkpointType: "auto", wantCommits: 0, wantOrder: "bulk,ack,ack,ack"},
+		{name: "manual", checkpointType: "manual", wantCommits: 1, wantOrder: "bulk,ack,ack,ack,commit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ack := &recordingAcknowledger{}
+			var bulkBodies []string
+			var ackedDuringBulk int
 
-	es := newTestESServer(t, func(body string, w http.ResponseWriter) {
-		acked, _, _ := ack.snapshot()
-		ackedDuringBulk = len(acked)
-		ack.mu.Lock()
-		ack.events = append(ack.events, "bulk")
-		ack.mu.Unlock()
-		bulkBodies = append(bulkBodies, body)
-		_, _ = w.Write([]byte(`{"errors":false}`))
-	})
+			es := newTestESServer(t, func(body string, w http.ResponseWriter) {
+				acked, _, _ := ack.snapshot()
+				ackedDuringBulk = len(acked)
+				ack.mu.Lock()
+				ack.events = append(ack.events, "bulk")
+				ack.mu.Unlock()
+				bulkBodies = append(bulkBodies, body)
+				_, _ = w.Write([]byte(`{"errors":false}`))
+			})
 
-	conn := newTestBulkAndConnector(t, es, ack, 10, nil, nil)
+			conn := newTestBulkAndConnector(t, es, ack, 10, tc.checkpointType, nil)
 
-	var seenTraceOK int
-	conn.mapper = func(event couchbase.Event) []document.ESActionDocument {
-		// Verify legacy contract: ListenerTrace is always non-nil and safe to derive child traces.
-		child := event.ListenerTrace.CreateChildTrace("map", nil)
-		defer child.Finish()
-		seenTraceOK++
-		if event.IsMutated {
-			return []document.ESActionDocument{document.NewIndexAction(event.Key, event.Value, nil)}
-		}
-		return []document.ESActionDocument{document.NewDeleteAction(event.Key, nil)}
-	}
+			var seenTraceOK int
+			conn.mapper = func(event couchbase.Event) []document.ESActionDocument {
+				// Verify legacy contract: ListenerTrace is always non-nil and safe to derive child traces.
+				child := event.ListenerTrace.CreateChildTrace("map", nil)
+				defer child.Finish()
+				seenTraceOK++
+				if event.IsMutated {
+					return []document.ESActionDocument{document.NewIndexAction(event.Key, event.Value, nil)}
+				}
+				return []document.ESActionDocument{document.NewDeleteAction(event.Key, nil)}
+			}
 
-	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 3, AutoAck: false}, conn.handleBatch)
-	bc.SetAcknowledger(ack)
+			bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 3, AutoAck: false}, conn.handleBatch)
+			bc.SetAcknowledger(ack)
 
-	mut := makeMutationEvent(1, 10, "orders", "k1", `{"v":1}`)
-	del := makeDeletionEvent(1, 11, "orders", "k2")
-	exp := makeExpirationEvent(1, 12, "_default", "k3")
+			mut := makeMutationEvent(1, 10, "orders", "k1", `{"v":1}`)
+			del := makeDeletionEvent(1, 11, "orders", "k2")
+			exp := makeExpirationEvent(1, 12, "_default", "k3")
 
-	if bc.OnMutation(mut) {
-		t.Fatal("expected deferred ack from BatchConsumer.OnMutation")
-	}
-	// Mutate borrowed buffers immediately to ensure BatchConsumer's owned arena protects them.
-	copy(mut.Key, "XX")
-	copy(mut.Value, `{"v":9}`)
+			if bc.OnMutation(mut) {
+				t.Fatal("expected deferred ack from BatchConsumer.OnMutation")
+			}
+			// Mutate borrowed buffers immediately to ensure BatchConsumer's owned arena protects them.
+			copy(mut.Key, "XX")
+			copy(mut.Value, `{"v":9}`)
 
-	if bc.OnDeletion(del) {
-		t.Fatal("expected deferred ack from BatchConsumer.OnDeletion")
-	}
-	if bc.OnExpiration(exp) {
-		t.Fatal("expected deferred ack from BatchConsumer.OnExpiration")
-	}
+			if bc.OnDeletion(del) {
+				t.Fatal("expected deferred ack from BatchConsumer.OnDeletion")
+			}
+			if bc.OnExpiration(exp) {
+				t.Fatal("expected deferred ack from BatchConsumer.OnExpiration")
+			}
 
-	if ackedDuringBulk != 0 {
-		t.Fatalf("events were acked before Elasticsearch bulk finished: %d", ackedDuringBulk)
-	}
-	if seenTraceOK != 3 || len(bulkBodies) != 1 {
-		t.Fatalf("expected 3 traced events in 1 bulk request, got traces=%d bulks=%d", seenTraceOK, len(bulkBodies))
-	}
-	if !strings.Contains(bulkBodies[0], `"_index":"idx-orders","_id":"k1"`) ||
-		!strings.Contains(bulkBodies[0], `{"v":1}`) ||
-		!strings.Contains(bulkBodies[0], `"delete":{"_index":"idx-orders","_id":"k2"`) ||
-		!strings.Contains(bulkBodies[0], `"delete":{"_index":"idx-default","_id":"k3"`) {
-		t.Fatalf("unexpected bulk payload:\n%s", bulkBodies[0])
-	}
+			if ackedDuringBulk != 0 {
+				t.Fatalf("events were acked before Elasticsearch bulk finished: %d", ackedDuringBulk)
+			}
+			if seenTraceOK != 3 || len(bulkBodies) != 1 {
+				t.Fatalf("expected 3 traced events in 1 bulk request, got traces=%d bulks=%d", seenTraceOK, len(bulkBodies))
+			}
+			if !strings.Contains(bulkBodies[0], `"_index":"idx-orders","_id":"k1"`) ||
+				!strings.Contains(bulkBodies[0], `{"v":1}`) ||
+				!strings.Contains(bulkBodies[0], `"delete":{"_index":"idx-orders","_id":"k2"`) ||
+				!strings.Contains(bulkBodies[0], `"delete":{"_index":"idx-default","_id":"k3"`) {
+				t.Fatalf("unexpected bulk payload:\n%s", bulkBodies[0])
+			}
 
-	acked, commits, order := ack.snapshot()
-	if len(acked) != 3 || acked[0] != 10 || acked[1] != 11 || acked[2] != 12 {
-		t.Fatalf("unexpected acked seqNos: %v", acked)
-	}
-	if commits != 1 {
-		t.Fatalf("expected 1 commit, got %d", commits)
-	}
-	wantOrder := "bulk,ack,ack,ack,commit"
-	if gotOrder := strings.Join(order, ","); gotOrder != wantOrder {
-		t.Fatalf("event order = %s, want %s", gotOrder, wantOrder)
+			acked, commits, order := ack.snapshot()
+			if len(acked) != 3 || acked[0] != 10 || acked[1] != 11 || acked[2] != 12 {
+				t.Fatalf("unexpected acked seqNos: %v", acked)
+			}
+			if commits != tc.wantCommits {
+				t.Fatalf("expected %d commits, got %d", tc.wantCommits, commits)
+			}
+			if gotOrder := strings.Join(order, ","); gotOrder != tc.wantOrder {
+				t.Fatalf("event order = %s, want %s", gotOrder, tc.wantOrder)
+			}
+		})
 	}
 }
 
@@ -282,7 +290,7 @@ func TestConnector_HandleBatch_FailureDoesNotAckWithoutSinkHandler(t *testing.T)
 		_, _ = w.Write([]byte(`{"error":"boom"}`))
 	})
 
-	conn := newTestBulkAndConnector(t, es, ack, 2, nil, nil)
+	conn := newTestBulkAndConnector(t, es, ack, 2, "manual", nil)
 	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 1, AutoAck: false}, conn.handleBatch)
 	bc.SetAcknowledger(ack)
 
@@ -309,7 +317,7 @@ func TestConnector_HandleBatch_SinkHandlerReceivesOwnedActionOnError(t *testing.
 			`"status":400,"error":{"type":"mapper_parsing_exception"}}}]}`))
 	})
 
-	conn := newTestBulkAndConnector(t, es, ack, 5, nil, sink)
+	conn := newTestBulkAndConnector(t, es, ack, 5, "manual", sink)
 	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 1, AutoAck: false}, conn.handleBatch)
 	bc.SetAcknowledger(ack)
 
@@ -337,7 +345,7 @@ func TestConnector_HandleBatch_SkippedEventsAndFanOutChunking(t *testing.T) {
 		_, _ = w.Write([]byte(`{"errors":false}`))
 	})
 
-	conn := newTestBulkAndConnector(t, es, ack, 2, nil, nil)
+	conn := newTestBulkAndConnector(t, es, ack, 2, "manual", nil)
 	conn.mapper = func(_ couchbase.Event) []document.ESActionDocument { return nil }
 
 	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 2, AutoAck: false}, conn.handleBatch)
@@ -368,66 +376,79 @@ func TestConnector_HandleBatch_SkippedEventsAndFanOutChunking(t *testing.T) {
 	}
 }
 
-func TestConnector_BatchMapperAndCommitTickerLifecycle(t *testing.T) {
-	ack := &recordingAcknowledger{}
-	var bodies []string
-	es := newTestESServer(t, func(body string, w http.ResponseWriter) {
-		bodies = append(bodies, body)
-		_, _ = w.Write([]byte(`{"errors":false}`))
+func TestConnector_BatchMapperAndCheckpointModeLifecycle(t *testing.T) {
+	t.Run("auto_mode_never_calls_commit", func(t *testing.T) {
+		ack := &recordingAcknowledger{}
+		var bodies []string
+		es := newTestESServer(t, func(body string, w http.ResponseWriter) {
+			bodies = append(bodies, body)
+			_, _ = w.Write([]byte(`{"errors":false}`))
+		})
+
+		conn := newTestBulkAndConnector(t, es, ack, 10, "", nil)
+		conn.mapper = nil
+		conn.batchMapper = func(batch *models.Batch) [][]document.ESActionDocument {
+			// Return shorter outer slice (index 2 implicitly skipped) and nil for index 1.
+			return [][]document.ESActionDocument{
+				{document.NewIndexAction(batch.Items[0].Key, batch.Items[0].Value, nil)},
+				nil,
+			}
+		}
+
+		bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 3, AutoAck: false}, conn.handleBatch)
+		bc.SetAcknowledger(ack)
+		handler := bc.WrapEventHandler(&DcpEventHandler{bulk: conn.bulk})
+
+		bc.OnMutation(makeMutationEvent(2, 20, "orders", "keep", `{"k":1}`))
+		bc.OnMutation(makeMutationEvent(2, 21, "orders", "skip1", `{"k":2}`))
+		bc.OnMutation(makeMutationEvent(2, 22, "orders", "skip2", `{"k":3}`))
+
+		if len(bodies) != 1 || !strings.Contains(bodies[0], `"_id":"keep"`) || strings.Contains(bodies[0], "skip") {
+			t.Fatalf("unexpected BatchMapper bulk body: %v", bodies)
+		}
+		acked, commits, _ := ack.snapshot()
+		if len(acked) != 3 || commits != 0 {
+			t.Fatalf("expected 3 acks and 0 commits in auto mode, got acked=%v commits=%d", acked, commits)
+		}
+
+		// Rebalance and stop hooks leave checkpoint saving to go-dcp in auto mode.
+		handler.BeforeRebalanceStart()
+		handler.BeforeStreamStop()
+		bc.OnMutation(makeMutationEvent(2, 23, "orders", "straggler", `{"s":1}`))
+		bc.FlushBeforeCheckpoint()
+		handler.BeforeStreamStart()
+		acked, commits, _ = ack.snapshot()
+		if len(acked) != 4 || commits != 0 {
+			t.Fatalf("expected 4 acks and 0 commits across lifecycle hooks in auto mode, got acked=%v commits=%d", acked, commits)
+		}
 	})
 
-	longTicker := time.Hour
-	conn := newTestBulkAndConnector(t, es, ack, 10, &longTicker, nil)
-	conn.mapper = nil
-	conn.batchMapper = func(batch *models.Batch) [][]document.ESActionDocument {
-		// Return shorter outer slice (index 2 implicitly skipped) and nil for index 1.
-		return [][]document.ESActionDocument{
-			{document.NewIndexAction(batch.Items[0].Key, batch.Items[0].Value, nil)},
-			nil,
+	t.Run("manual_mode_commits_every_flushed_batch", func(t *testing.T) {
+		ack := &recordingAcknowledger{}
+		es := newTestESServer(t, func(_ string, w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"errors":false}`))
+		})
+
+		conn := newTestBulkAndConnector(t, es, ack, 10, "manual", nil)
+		bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 2, AutoAck: false}, conn.handleBatch)
+		bc.SetAcknowledger(ack)
+		handler := bc.WrapEventHandler(&DcpEventHandler{bulk: conn.bulk})
+
+		bc.OnMutation(makeMutationEvent(2, 30, "orders", "m1", `{"k":1}`))
+		bc.OnMutation(makeMutationEvent(2, 31, "orders", "m2", `{"k":2}`))
+		acked, commits, _ := ack.snapshot()
+		if len(acked) != 2 || commits != 1 {
+			t.Fatalf("expected immediate commit in manual mode, got acked=%v commits=%d", acked, commits)
 		}
-	}
 
-	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 3, AutoAck: false}, conn.handleBatch)
-	bc.SetAcknowledger(ack)
-	handler := bc.WrapEventHandler(&DcpEventHandler{bulk: conn.bulk})
-
-	bc.OnMutation(makeMutationEvent(2, 20, "orders", "keep", `{"k":1}`))
-	bc.OnMutation(makeMutationEvent(2, 21, "orders", "skip1", `{"k":2}`))
-	bc.OnMutation(makeMutationEvent(2, 22, "orders", "skip2", `{"k":3}`))
-
-	if len(bodies) != 1 || !strings.Contains(bodies[0], `"_id":"keep"`) || strings.Contains(bodies[0], "skip") {
-		t.Fatalf("unexpected BatchMapper bulk body: %v", bodies)
-	}
-	acked, commits, _ := ack.snapshot()
-	if len(acked) != 3 || commits != 0 {
-		t.Fatalf("expected 3 acks with deferred commit before ticker, got acked=%v commits=%d", acked, commits)
-	}
-
-	// Rebalance flushes pending uncommitted acks.
-	handler.BeforeRebalanceStart()
-	_, commits, _ = ack.snapshot()
-	if commits != 1 {
-		t.Fatalf("expected rebalance to flush pending commit, got %d", commits)
-	}
-
-	// BeforeStreamStop enables forceCommit so FlushBeforeCheckpoint stragglers commit too.
-	handler.BeforeStreamStop()
-	bc.OnMutation(makeMutationEvent(2, 23, "orders", "straggler", `{"s":1}`))
-	bc.FlushBeforeCheckpoint()
-	_, commits, _ = ack.snapshot()
-	if commits != 2 {
-		t.Fatalf("expected straggler commit during shutdown, got %d", commits)
-	}
-
-	// BeforeStreamStart restores deferred commit cadence.
-	handler.BeforeStreamStart()
-	bc.OnMutation(makeMutationEvent(2, 24, "orders", "after1", `{"a":1}`))
-	bc.OnMutation(makeMutationEvent(2, 25, "orders", "after2", `{"a":2}`))
-	bc.OnMutation(makeMutationEvent(2, 26, "orders", "after3", `{"a":3}`))
-	_, commits, _ = ack.snapshot()
-	if commits != 2 {
-		t.Fatalf("expected deferred commit restored after BeforeStreamStart, got %d", commits)
-	}
+		handler.BeforeStreamStop()
+		bc.OnMutation(makeMutationEvent(2, 32, "orders", "straggler", `{"s":1}`))
+		bc.FlushBeforeCheckpoint()
+		acked, commits, _ = ack.snapshot()
+		if len(acked) != 3 || commits != 2 {
+			t.Fatalf("expected straggler commit in manual mode, got acked=%v commits=%d", acked, commits)
+		}
+	})
 }
 
 func TestConnector_BatchConsumerRebalanceDiscard(t *testing.T) {
@@ -438,7 +459,7 @@ func TestConnector_BatchConsumerRebalanceDiscard(t *testing.T) {
 		_, _ = w.Write([]byte(`{"errors":false}`))
 	})
 
-	conn := newTestBulkAndConnector(t, es, ack, 10, nil, nil)
+	conn := newTestBulkAndConnector(t, es, ack, 10, "", nil)
 	bc := models.NewBatchConsumer(models.BatchConfig{MaxEvents: 10, AutoAck: false}, conn.handleBatch)
 	bc.SetAcknowledger(ack)
 
@@ -452,8 +473,8 @@ func TestConnector_BatchConsumerRebalanceDiscard(t *testing.T) {
 		t.Fatalf("unexpected flushed body after DiscardVBuckets: %v", bodies)
 	}
 	acked, commits, _ := ack.snapshot()
-	if len(acked) != 1 || acked[0] != 10 || commits != 1 {
-		t.Fatalf("expected only surviving vbID 1 seqNo 10 acked, got acked=%v commits=%d", acked, commits)
+	if len(acked) != 1 || acked[0] != 10 || commits != 0 {
+		t.Fatalf("expected only surviving vbID 1 seqNo 10 acked with 0 manual commits in auto mode, got acked=%v commits=%d", acked, commits)
 	}
 
 	// Forced-full rebalance discard drops buffered events without ES flush or ack.
@@ -475,33 +496,23 @@ func TestBulk_StartLoopsExitCleanlyOnIdempotentClose(t *testing.T) {
 		_, _ = w.Write([]byte(`{"errors":false}`))
 	})
 
-	tick := 15 * time.Millisecond
-	conn := newTestBulkAndConnector(t, es, ack, 10, &tick, nil)
+	conn := newTestBulkAndConnector(t, es, ack, 10, "manual", nil)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		conn.bulk.StartCommitLoop()
+		conn.bulk.StartBulk()
 	}()
 
-	// Trigger a deferred commit via ProcessBatch (all-skipped batch marks uncommitted ack).
+	// All-skipped batch commits immediately in manual mode.
 	conn.bulk.ProcessBatch(
 		1,
 		func(_ int) (time.Time, string, []document.ESActionDocument) { return time.Now(), "_default", nil },
 		func() {},
 		nil,
 	)
-	deadline := time.After(time.Second)
-	for {
-		_, commits, _ := ack.snapshot()
-		if commits > 0 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("timed out waiting for StartCommitLoop commit")
-		case <-time.After(5 * time.Millisecond):
-		}
+	if _, commits, _ := ack.snapshot(); commits != 1 {
+		t.Fatalf("expected 1 synchronous commit in manual mode, got %d", commits)
 	}
 
 	conn.bulk.Close()
@@ -509,7 +520,7 @@ func TestBulk_StartLoopsExitCleanlyOnIdempotentClose(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("StartCommitLoop did not exit after Close")
+		t.Fatal("StartBulk did not exit after Close")
 	}
 
 	// Lazy StartBulk returns immediately after Close without leaking a ticker.

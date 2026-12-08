@@ -17,7 +17,7 @@ import (
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/document"
 )
 
-func newPipelineTestBulk(t *testing.T, srvURL string, batchSize, concurrent int) *Bulk {
+func newPipelineTestBulkWithCheckpoint(t *testing.T, srvURL string, batchSize, concurrent int, checkpointType string) *Bulk {
 	t.Helper()
 	es, err := client.NewClient(client.Config{
 		Addresses:    []string{srvURL},
@@ -28,18 +28,17 @@ func newPipelineTestBulk(t *testing.T, srvURL string, batchSize, concurrent int)
 	}
 	t.Cleanup(es.Close)
 
-	zero := time.Duration(0)
 	cfg := &config.Config{
 		Elasticsearch: config.Elasticsearch{
-			Urls:                      []string{srvURL},
-			CollectionIndexMapping:    map[string]string{"_default": "idx"},
-			BatchSizeLimit:            batchSize,
-			BatchTickerDuration:       time.Hour,
-			BatchCommitTickerDuration: &zero,
-			ConcurrentRequest:         concurrent,
-			MaxRetries:                1,
+			Urls:                   []string{srvURL},
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+			BatchSizeLimit:         batchSize,
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      concurrent,
+			MaxRetries:             1,
 		},
 	}
+	cfg.Dcp.Checkpoint.Type = checkpointType
 	cfg.ApplyDefaults()
 	b, err := NewBulk(cfg, func() {}, map[string]*client.Client{"": es}, nil)
 	if err != nil {
@@ -47,6 +46,11 @@ func newPipelineTestBulk(t *testing.T, srvURL string, batchSize, concurrent int)
 	}
 	t.Cleanup(b.Close)
 	return b
+}
+
+func newPipelineTestBulk(t *testing.T, srvURL string, batchSize, concurrent int) *Bulk {
+	t.Helper()
+	return newPipelineTestBulkWithCheckpoint(t, srvURL, batchSize, concurrent, "")
 }
 
 func TestPipeline_FullBatchPerConcurrentRequestAndFIFOAck(t *testing.T) {
@@ -272,16 +276,31 @@ func TestPipeline_FanOutAndForceCommitSyncDrain(t *testing.T) {
 		t.Fatalf("expected 3 fan-out requests and 1 ack, got reqs=%d acked=%d", reqCount.Load(), acked.Load())
 	}
 
-	// forceCommit drains synchronously before ProcessBatch returns (shutdown straggler contract).
+	// forceCommit drains synchronously before ProcessBatch returns (shutdown/rebalance straggler contract).
+	// In default auto mode, batch.Ack() runs synchronously while batch.Commit() is left to go-dcp.
 	b.SetForceCommit(true)
-	var stragglerAcked, stragglerCommitted atomic.Int32
+	var autoAcked, autoCommitted atomic.Int32
 	b.ProcessBatch(1, func(_ int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{
+			document.NewIndexAction([]byte("last-auto"), []byte(`{}`), nil),
+		}
+	}, func() { autoAcked.Add(1) }, func() { autoCommitted.Add(1) })
+	if autoAcked.Load() != 1 || autoCommitted.Load() != 0 {
+		t.Fatalf("expected synchronous ack and 0 commits under forceCommit in auto mode, got ack=%d commit=%d",
+			autoAcked.Load(), autoCommitted.Load())
+	}
+
+	// In manual mode, forceCommit drains synchronously and commits after ack.
+	bManual := newPipelineTestBulkWithCheckpoint(t, srv.URL, 2, 2, "manual")
+	bManual.SetForceCommit(true)
+	var stragglerAcked, stragglerCommitted atomic.Int32
+	bManual.ProcessBatch(1, func(_ int) (time.Time, string, []document.ESActionDocument) {
 		return time.Now(), "_default", []document.ESActionDocument{
 			document.NewIndexAction([]byte("last"), []byte(`{}`), nil),
 		}
 	}, func() { stragglerAcked.Add(1) }, func() { stragglerCommitted.Add(1) })
 	if stragglerAcked.Load() != 1 || stragglerCommitted.Load() != 1 {
-		t.Fatalf("expected synchronous ack+commit under forceCommit, got ack=%d commit=%d",
+		t.Fatalf("expected synchronous ack+commit under forceCommit in manual mode, got ack=%d commit=%d",
 			stragglerAcked.Load(), stragglerCommitted.Load())
 	}
 }

@@ -595,18 +595,17 @@ func TestElasticsearch_E2E_GracefulShutdownLongCommitAndMultiScope(t *testing.T)
 		return []document.ESActionDocument{document.NewIndexActionWithIndexName(target, event.Key, event.Value, nil)}
 	}
 
-	// 1h commit ticker ensures periodic commits do NOT fire during the test; graceful stop must persist checkpoints.
-	longCommit := time.Hour
+	// 1h checkpoint interval ensures periodic auto saves do NOT fire during the test; graceful stop must persist checkpoints.
 	makeCfg := func(port int) config.Config {
 		cfg := baseLiveConfig(env, "grp-e2e-long-commit-scope", port, config.Elasticsearch{
-			Username:                  env.esUser,
-			Password:                  env.esPass,
-			BatchSizeLimit:            10,
-			BatchTickerDuration:       100 * time.Millisecond,
-			BatchCommitTickerDuration: &longCommit,
-			ConcurrentRequest:         4,
-			CollectionIndexMapping:    map[string]string{"orders": defOrdersIdx},
+			Username:               env.esUser,
+			Password:               env.esPass,
+			BatchSizeLimit:         10,
+			BatchTickerDuration:    100 * time.Millisecond,
+			ConcurrentRequest:      4,
+			CollectionIndexMapping: map[string]string{"orders": defOrdersIdx},
 		})
+		cfg.Dcp.Checkpoint.Interval = time.Hour
 		cfg.Dcp.Scopes = []dcpConfig.ScopeFilter{
 			{Name: "_default", Collections: []string{"orders"}},
 			{Name: "shop", Collections: []string{"orders"}},
@@ -659,7 +658,7 @@ func TestElasticsearch_E2E_GracefulShutdownLongCommitAndMultiScope(t *testing.T)
 		return ok1 && ok2 && defReplayed >= 2 && shopReplayed >= 2
 	})
 	if int(defReplayed) != 2 || int(shopReplayed) != 2 {
-		t.Fatalf("graceful stop with 1h commit ticker lost checkpoints: replayed def=%v shop=%v (want 2, 2)", defReplayed, shopReplayed)
+		t.Fatalf("graceful stop with 1h checkpoint interval lost checkpoints: replayed def=%v shop=%v (want 2, 2)", defReplayed, shopReplayed)
 	}
 }
 
@@ -868,17 +867,16 @@ func TestElasticsearch_E2E_CouchbaseMembershipRebalance(t *testing.T) {
 	cbFlushBucket(t, env, "live-test")
 	cbFlushBucket(t, env, "checkpoint")
 
-	commitTick := 500 * time.Millisecond
 	makeRebalanceCfg := func(port int) config.Config {
 		cfg := baseLiveConfig(env, "grp-e2e-cb-rebalance", port, config.Elasticsearch{
-			Username:                  env.esUser,
-			Password:                  env.esPass,
-			BatchSizeLimit:            20,
-			BatchTickerDuration:       100 * time.Millisecond,
-			BatchCommitTickerDuration: &commitTick,
-			ConcurrentRequest:         4,
-			CollectionIndexMapping:    map[string]string{"_default": idx},
+			Username:               env.esUser,
+			Password:               env.esPass,
+			BatchSizeLimit:         20,
+			BatchTickerDuration:    100 * time.Millisecond,
+			ConcurrentRequest:      4,
+			CollectionIndexMapping: map[string]string{"_default": idx},
 		})
+		cfg.Dcp.Checkpoint.Interval = 500 * time.Millisecond
 		cfg.Dcp.Dcp.Group.Membership = dcpConfig.DCPGroupMembership{
 			Type:           "couchbase",
 			RebalanceDelay: 2 * time.Second,
@@ -1028,7 +1026,6 @@ elasticsearch:
   password: "${IT_ES_PASS}"
   batchSizeLimit: ${IT_BATCH_SIZE}
   batchTickerDuration: ${IT_TICK}
-  batchCommitTickerDuration: 0s
   batchByteSizeLimit: 4mb
   concurrentRequest: ${IT_CONCURRENT}
   compressionEnabled: ${IT_COMPRESS}

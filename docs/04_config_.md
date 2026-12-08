@@ -36,11 +36,10 @@ elasticsearch:
   # username: elastic
   # password: ${ES_PASSWORD}
 
-  # Batching & checkpoint commits (defaults shown)
+  # Batching (defaults shown)
   # batchSizeLimit: 1000            # max actions per bulk request (matches CBES `actions`)
   # batchTickerDuration: 1s
   # batchByteSizeLimit: 10mb
-  # batchCommitTickerDuration: 5s   # set 0s to commit immediately after every flushed batch
   # concurrentRequest: 4            # max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`)
   # compressionEnabled: false
 
@@ -79,9 +78,10 @@ substitution prevents second-order expansion). Explicit YAML tags (e.g. `!!int $
 non-empty, non-merge (`"<<"`), non-null single-line scalars without `#` decode with typed YAML inference, while quoted
 values, empty strings, merge keys, null literals (`~`/`null`/`Null`/`NULL`), and multiline/`#` strings stay literal `!!str`.
 
-> **Manual checkpointing:** `connector.go` validates `checkpoint.type` (`""`, `"manual"`, or `"auto"` — any other value
-> returns an error; `"auto"` logs a warning), clones `cfg.Dcp`, and always sets `Checkpoint.Type = "manual"` before
-> constructing the `go-dcp` client, ensuring checkpoints advance only after Elasticsearch writes complete.
+> **Checkpointing:** `checkpoint.type` accepts `""`, `"auto"`, or `"manual"` (case-insensitive, trimmed; any other value
+> returns an error). It defaults to `"auto"`, using `go-dcp`'s native `checkpoint.interval` (default `60s`) plus
+> incremental-rebalance and shutdown saves while `AutoAck: false` ensures offsets advance only after Elasticsearch writes
+> succeed. Set `checkpoint.type: manual` to commit synchronously after every flushed batch.
 
 ## Providing Config to `ConnectorBuilder`
 
@@ -151,7 +151,6 @@ type Config struct {
 
 type Elasticsearch struct {
 	BatchByteSizeLimit          any                      `yaml:"batchByteSizeLimit"`
-	BatchCommitTickerDuration   *time.Duration           `yaml:"batchCommitTickerDuration"`
 	CollectionIndexMapping      map[string]string        `yaml:"collectionIndexMapping"`
 	MaxConnsPerHost             *int                     `yaml:"maxConnsPerHost"`
 	MaxIdleConnDuration         *time.Duration           `yaml:"maxIdleConnDuration"`
@@ -214,7 +213,6 @@ During `Build()`, the connector verifies a mapper is configured and then runs:
    * `BatchTickerDuration`: `1s`
    * `BatchSizeLimit`: `1000` (per bulk request, matching CBES `actions`)
    * `BatchByteSizeLimit`: `10mb` (resolved to integer bytes via `go-dcp/helpers`)
-   * `BatchCommitTickerDuration`: `5s` (set `0s` explicitly for synchronous per-batch commits)
    * `ConcurrentRequest`: `4` (max concurrent pipelined in-flight bulk requests)
    * `DiscoverNodesInterval`: `5m` (`0s` disables periodic polling)
    * `MaxRetries`: `math.MaxInt`
@@ -244,7 +242,7 @@ During `Build()`, the connector verifies a mapper is configured and then runs:
    `rejectionLog.index`, and valid seed URLs (no control characters, valid port `1..65535`, no `@` in path, no query
    strings or fragments, `https://` required when TLS is configured, and no mixed `http://` + `https://` pools).
 
-For the full field-by-field table, see [README.md](../README.md#elasticsearch-specific-configuration).
+For the full field-by-field table, see [README.md](../README.md#configuration).
 
 ## Credential Redaction
 

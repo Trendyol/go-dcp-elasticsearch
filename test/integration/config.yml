@@ -7,7 +7,8 @@ rollbackMitigation:
   disabled: false
   interval: 1s
 checkpoint:
-  type: manual
+  type: auto
+  interval: 2s
   autoReset: earliest
 dcp:
   group:
@@ -28,7 +29,6 @@ api:
 elasticsearch:
   batchSizeLimit: 1000
   batchTickerDuration: 500ms
-  batchCommitTickerDuration: 2s
   batchByteSizeLimit: 10mb
   concurrentRequest: 4
   compressionEnabled: true

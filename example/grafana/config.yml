@@ -31,7 +31,6 @@ elasticsearch:
   batchSizeLimit: 1000
   batchByteSizeLimit: 10mb
   batchTickerDuration: 1s
-  batchCommitTickerDuration: 5s
   concurrentRequest: 4
   maxIdemponentCallAttempts: 1
   retry:

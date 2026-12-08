@@ -50,7 +50,6 @@ type Bulk struct {
 	batchKeys               map[string]int
 	dcpCheckpointCommit     func()
 	batchTicker             *time.Ticker
-	batchCommitTicker       *time.Ticker
 	stopCh                  chan struct{}
 	reqCtx                  context.Context
 	reqCancel               context.CancelFunc
@@ -89,12 +88,12 @@ type Bulk struct {
 	syncFatal               any
 	closeOnce               sync.Once
 	hasUncommittedAcks      atomic.Bool
-	commitLoopRunning       atomic.Bool
 	forceCommit             atomic.Bool
 	stopping                atomic.Bool
 	shuttingDown            atomic.Bool
 	syncCanceled            atomic.Bool
 	closing                 atomic.Bool
+	manualCommit            bool
 	isDcpRebalancing        bool
 }
 
@@ -172,6 +171,7 @@ func NewBulk(
 		batch:               make([]*dcpElasticsearch.BatchItem, 0, initialCap),
 		batchKeys:           make(map[string]int, initialCap),
 		sinkResponseHandler: sinkResponseHandler,
+		manualCommit:        strings.EqualFold(strings.TrimSpace(cfg.Dcp.Checkpoint.Type), "manual"),
 	}
 	if cfg.Elasticsearch.ConcurrentRequest > 1 {
 		b.pipeline = newBulkPipeline(cfg.Elasticsearch.ConcurrentRequest)
@@ -190,10 +190,6 @@ func NewBulk(
 			ElasticsearchClients: maps.Clone(normalizedClients),
 		})
 		succeeded = true
-	}
-
-	if cfg.Elasticsearch.BatchCommitTickerDuration != nil && *cfg.Elasticsearch.BatchCommitTickerDuration > 0 {
-		b.batchCommitTicker = time.NewTicker(*cfg.Elasticsearch.BatchCommitTickerDuration)
 	}
 
 	return b, nil
@@ -382,8 +378,7 @@ func (b *Bulk) sleepRetry(d time.Duration) bool {
 }
 
 // StartBulk runs the periodic batch flush loop for direct Bulk.AddActions callers.
-// The connector itself delegates batching to go-dcp's BatchConsumer and only calls
-// StartCommitLoop when BatchCommitTickerDuration is configured.
+// The connector itself delegates batching to go-dcp's BatchConsumer.
 func (b *Bulk) StartBulk() {
 	if !b.enterLoop() {
 		return
@@ -413,10 +408,6 @@ func (b *Bulk) StartBulk() {
 			b.flushLock.Unlock()
 		}()
 	}
-	var commitCh <-chan time.Time
-	if b.batchCommitTicker != nil {
-		commitCh = b.batchCommitTicker.C
-	}
 	for {
 		if b.isClosed() {
 			return
@@ -429,47 +420,13 @@ func (b *Bulk) StartBulk() {
 				return
 			}
 			b.flushMessages()
-		case <-commitCh:
-			if b.isClosed() {
-				return
-			}
-			b.FlushPendingCommit()
 		}
 	}
 }
 
-// StartCommitLoop periodically persists acknowledged checkpoints when
-// BatchCommitTickerDuration is configured and batching is owned externally
-// by go-dcp's BatchConsumer. Exits cleanly when Close is called.
-func (b *Bulk) StartCommitLoop() {
-	if b.batchCommitTicker == nil {
-		return
-	}
-	if !b.enterLoop() {
-		return
-	}
-	defer b.loopsWG.Done()
-
-	b.commitLoopRunning.Store(true)
-	defer b.commitLoopRunning.Store(false)
-	for {
-		if b.isClosed() {
-			return
-		}
-		select {
-		case <-b.stopCh:
-			return
-		case <-b.batchCommitTicker.C:
-			if b.isClosed() {
-				return
-			}
-			b.FlushPendingCommit()
-		}
-	}
-}
-
-// SetForceCommit toggles immediate checkpoint commits after each flushed batch
-// (used during graceful shutdown and rebalance stop transitions).
+// SetForceCommit toggles synchronous pipeline draining on ProcessBatch during
+// graceful shutdown and rebalance transitions so in-flight batches finish and
+// invoke batch.Ack() before checkpoint saves or vBucket release.
 func (b *Bulk) SetForceCommit(force bool) {
 	if b == nil {
 		return
@@ -508,10 +465,12 @@ func (b *Bulk) drainNoPanic() {
 	_ = b.DrainErr()
 }
 
-// FlushPendingCommit persists acknowledged offsets if any have accumulated since
-// the last checkpoint commit. Serialized with commitMu so rebalance and shutdown
-// hooks wait for any in-flight checkpoint commit triggered by StartCommitLoop.
+// FlushPendingCommit persists acknowledged offsets in manual checkpoint mode
+// if any have accumulated since the last commit. It is a no-op in auto mode.
 func (b *Bulk) FlushPendingCommit() {
+	if b == nil || !b.manualCommit {
+		return
+	}
 	b.commitMu.Lock()
 	defer b.commitMu.Unlock()
 	if b.hasUncommittedAcks.Swap(false) && b.dcpCheckpointCommit != nil {
@@ -1165,6 +1124,9 @@ func (b *Bulk) runCommitLocked(commit func()) {
 }
 
 func (b *Bulk) commitAfterAck(commitFn func()) {
+	if !b.manualCommit {
+		return
+	}
 	commit := commitFn
 	if commit == nil {
 		commit = b.dcpCheckpointCommit
@@ -1172,22 +1134,7 @@ func (b *Bulk) commitAfterAck(commitFn func()) {
 	if commit == nil {
 		return
 	}
-	if b.batchCommitTicker == nil || b.isForceCommit() {
-		b.runCommitLocked(commit)
-		return
-	}
-	// When StartCommitLoop owns periodic checkpoint persistence, avoid stalling
-	// the ES write hot path on synchronous KV checkpoint writes.
-	if b.commitLoopRunning.Load() {
-		b.hasUncommittedAcks.Store(true)
-		return
-	}
-	select {
-	case <-b.batchCommitTicker.C:
-		b.runCommitLocked(commit)
-	default:
-		b.hasUncommittedAcks.Store(true)
-	}
+	b.runCommitLocked(commit)
 }
 
 var (
@@ -1313,9 +1260,6 @@ func (b *Bulk) Close() {
 			b.batchTicker = nil
 		}
 		b.flushLock.Unlock()
-		if b.batchCommitTicker != nil {
-			b.batchCommitTicker.Stop()
-		}
 
 		b.loopsWG.Wait()
 
@@ -1338,7 +1282,9 @@ func (b *Bulk) drainPendingAcksLocked() bool {
 	}
 	clear(b.pendingAcks)
 	b.pendingAcks = b.pendingAcks[:0]
-	b.hasUncommittedAcks.Store(true)
+	if b.manualCommit {
+		b.hasUncommittedAcks.Store(true)
+	}
 	return true
 }
 
@@ -1454,24 +1400,13 @@ func (b *Bulk) flushMessages() {
 }
 
 func (b *Bulk) CheckAndCommit() {
-	if b.dcpCheckpointCommit == nil {
+	if b == nil || !b.manualCommit || b.dcpCheckpointCommit == nil {
 		return
 	}
 	b.commitMu.Lock()
 	defer b.commitMu.Unlock()
-	if b.batchCommitTicker == nil || b.isForceCommit() {
-		b.hasUncommittedAcks.Store(false)
-		b.dcpCheckpointCommit()
-		return
-	}
-
-	select {
-	case <-b.batchCommitTicker.C:
-		b.hasUncommittedAcks.Store(false)
-		b.dcpCheckpointCommit()
-	default:
-		b.hasUncommittedAcks.Store(true)
-	}
+	b.hasUncommittedAcks.Store(false)
+	b.dcpCheckpointCommit()
 }
 
 func isValidUpdateJSONObject(src []byte) bool {

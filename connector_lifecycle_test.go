@@ -157,8 +157,7 @@ func TestConnector_LifecycleAndBoundedShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tick := 10 * time.Millisecond
-	cfg := &config.Config{Elasticsearch: config.Elasticsearch{BatchCommitTickerDuration: &tick}}
+	cfg := &config.Config{}
 	b, err := bulk.NewBulk(cfg, sd2.Commit, map[string]*client.Client{"": es}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +231,7 @@ func TestDcpEventHandler_NilGuardsRebalanceAndNoPanicOnFatalDrain(t *testing.T) 
 			CollectionIndexMapping: map[string]string{"_default": "idx"},
 		},
 	}
+	cfg.Dcp.Checkpoint.Type = "manual"
 	b, err := bulk.NewBulk(cfg, func() { commits.Add(1) }, map[string]*client.Client{"": c}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +282,7 @@ func TestConnector_ShutdownHookArmsTimerAndBatchMapperIsolationAndStartRePanicsF
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"errors":false}`))
 	})
-	conn := newTestBulkAndConnector(t, stOK, ack, 10, nil, nil)
+	conn := newTestBulkAndConnector(t, stOK, ack, 10, "manual", nil)
 	conn.mapper = nil
 	conn.batchMapper = func(view *models.Batch) [][]document.ESActionDocument {
 		out := make([][]document.ESActionDocument, len(view.Items))
@@ -504,10 +504,31 @@ func TestMapper_ScopeNameDeletionValueAndCheckpointValidation(t *testing.T) {
 		t.Fatalf("unexpected mapped delete event: %+v", captured)
 	}
 
-	if err := validateCheckpointType("bogus"); err == nil {
+	if _, err := validateCheckpointType("bogus"); err == nil {
 		t.Fatal("expected error for invalid checkpoint.type")
 	}
-	if err := validateCheckpointType("auto"); err != nil {
-		t.Fatalf("unexpected error for auto checkpoint.type: %v", err)
+
+	var logBuf bytes.Buffer
+	logger.Set(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	defer logger.Set(slog.Default())
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", "auto"},
+		{"  ", "auto"},
+		{"auto", "auto"},
+		{" AUTO ", "auto"},
+		{"manual", "manual"},
+		{" Manual ", "manual"},
+	} {
+		got, err := validateCheckpointType(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("validateCheckpointType(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no warning logged for auto/manual checkpoint.type, got %s", logBuf.String())
 	}
 }
