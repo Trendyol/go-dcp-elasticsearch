@@ -27,6 +27,7 @@ const (
 	redactedSecret        = "*****"
 	schemeHTTP            = "http"
 	schemeHTTPS           = "https"
+	defaultDcpPriority    = config.DcpPriorityHigh
 )
 
 func NormalizeClusterKey(clusterKey string) string {
@@ -612,6 +613,10 @@ func (c *Config) ApplyDefaults() {
 		}
 		ApplyElasticsearchDefaults(&block)
 		c.Elasticsearch.Clusters[name] = block
+	}
+
+	if strings.TrimSpace(c.Dcp.Dcp.Config.Priority) == "" {
+		c.Dcp.Dcp.Config.Priority = defaultDcpPriority
 	}
 }
 

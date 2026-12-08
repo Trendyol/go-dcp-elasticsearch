@@ -73,7 +73,7 @@ Examples: [Struct Config](example/struct-config/main.go) · [File Config](exampl
 
 ## Configuration
 
-See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` is enforced to `"manual"`.
+See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` is enforced to `"manual"` and unset `dcp.config.priority` defaults to `"high"`.
 
 ### Elasticsearch (`elasticsearch.*`)
 

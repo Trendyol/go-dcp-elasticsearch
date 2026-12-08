@@ -3,6 +3,8 @@ package config
 import (
 	"testing"
 	"time"
+
+	dcpConfig "github.com/Trendyol/go-dcp/config"
 )
 
 func Test_ApplyDefaults_RetryDefaultsOnlyWhenEnabled(t *testing.T) {
@@ -109,16 +111,31 @@ func Test_ApplyDefaults_TunedBatchAndCommitDefaults(t *testing.T) {
 	if es.BatchCommitTickerDuration == nil || *es.BatchCommitTickerDuration != 5*time.Second {
 		t.Fatalf("BatchCommitTickerDuration = %v, want 5s", es.BatchCommitTickerDuration)
 	}
+	if c.Dcp.Dcp.Config.Priority != dcpConfig.DcpPriorityHigh {
+		t.Fatalf("Dcp.Config.Priority = %q, want %q", c.Dcp.Dcp.Config.Priority, dcpConfig.DcpPriorityHigh)
+	}
 
-	// Explicit 0s must be preserved (signals immediate per-batch commit).
+	// Explicit 0s commit ticker and explicit priority must be preserved.
 	zero := time.Duration(0)
 	c2 := &Config{Elasticsearch: Elasticsearch{
 		Urls:                      []string{"http://localhost:9200"},
 		BatchCommitTickerDuration: &zero,
 	}}
+	c2.Dcp.Dcp.Config.Priority = dcpConfig.DcpPriorityLow
 	c2.ApplyDefaults()
 	if c2.Elasticsearch.BatchCommitTickerDuration == nil || *c2.Elasticsearch.BatchCommitTickerDuration != 0 {
 		t.Fatalf("explicit 0s BatchCommitTickerDuration must be preserved, got %v", c2.Elasticsearch.BatchCommitTickerDuration)
+	}
+	if c2.Dcp.Dcp.Config.Priority != dcpConfig.DcpPriorityLow {
+		t.Fatalf("explicit Dcp.Config.Priority overwritten: got %q", c2.Dcp.Dcp.Config.Priority)
+	}
+
+	// Whitespace-only priority defaults to high.
+	c3 := &Config{Elasticsearch: Elasticsearch{Urls: []string{"http://localhost:9200"}}}
+	c3.Dcp.Dcp.Config.Priority = "   "
+	c3.ApplyDefaults()
+	if c3.Dcp.Dcp.Config.Priority != dcpConfig.DcpPriorityHigh {
+		t.Fatalf("whitespace Dcp.Config.Priority = %q, want %q", c3.Dcp.Dcp.Config.Priority, dcpConfig.DcpPriorityHigh)
 	}
 }
 
