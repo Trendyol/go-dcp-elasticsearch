@@ -906,6 +906,21 @@ func TestElasticsearch_E2E_CouchbaseMembershipRebalance(t *testing.T) {
 		return esCount(t, es, idx) == 40
 	})
 
+	var totalVBuckets int
+	waitFor(t, 15*time.Second, "replica 1 reports bucket vBucket count", func() bool {
+		requireNotPanicked(t, rc1)
+		m1, e1 := tryScrapeMetrics(port1)
+		if e1 != nil {
+			return false
+		}
+		vb, ok := metricValue(m1, "cbgo_vbucket_count_current")
+		if !ok || int(vb) <= 0 {
+			return false
+		}
+		totalVBuckets = int(vb)
+		return true
+	})
+
 	// Scale out: start replica 2 in the same consumer group while writing phase-2 docs.
 	port2 := pickFreePort(t)
 	rc2 := startConnector(t, dcpelasticsearch.NewConnectorBuilder(makeRebalanceCfg(port2)))
@@ -923,7 +938,7 @@ func TestElasticsearch_E2E_CouchbaseMembershipRebalance(t *testing.T) {
 		}
 		a1, _ := metricValue(m1, "cbgo_active_stream_current")
 		a2, _ := metricValue(m2, "cbgo_active_stream_current")
-		return int(a1) > 0 && int(a2) > 0 && int(a1+a2) == 1024
+		return int(a1) > 0 && int(a2) > 0 && int(a1+a2) == totalVBuckets
 	})
 
 	// Scale in: stop replica 2 mid-stream and write phase-3 docs + updates + deletes.
@@ -936,7 +951,8 @@ func TestElasticsearch_E2E_CouchbaseMembershipRebalance(t *testing.T) {
 	}
 
 	wantCount := int64(totalDocs - 10)
-	waitFor(t, 60*time.Second, "replica 1 reclaims all 1024 vBuckets and all docs converge", func() bool {
+	reclaimMsg := fmt.Sprintf("replica 1 reclaims all %d vBuckets and all docs converge", totalVBuckets)
+	waitFor(t, 60*time.Second, reclaimMsg, func() bool {
 		requireNotPanicked(t, rc1)
 		m1, e1 := tryScrapeMetrics(port1)
 		if e1 != nil {
@@ -944,7 +960,7 @@ func TestElasticsearch_E2E_CouchbaseMembershipRebalance(t *testing.T) {
 		}
 		a1, _ := metricValue(m1, "cbgo_active_stream_current")
 		esRefresh(t, es, idx)
-		return int(a1) == 1024 && esCount(t, es, idx) == wantCount
+		return int(a1) == totalVBuckets && esCount(t, es, idx) == wantCount
 	})
 	for i := range 10 {
 		if st, _ := esGetDoc(t, es, idx, fmt.Sprintf("reb-%d", i), ""); st != http.StatusNotFound {
