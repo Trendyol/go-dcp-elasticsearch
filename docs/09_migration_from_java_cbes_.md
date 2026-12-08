@@ -59,7 +59,7 @@ This guide walks through migrating from the official Java **Couchbase Elasticsea
 | `[elasticsearch.bulkRequestLimits]` `bytes = '10mb'` | `elasticsearch.batchByteSizeLimit: 10mb` *(default)* | Maximum encoded NDJSON byte size **per bulk request**. |
 | `[elasticsearch.bulkRequestLimits]` `concurrentRequests = 2` | `elasticsearch.concurrentRequest: 4` *(default)* | Max concurrent pipelined in-flight full bulk requests. Lower to `2` to match CBES's default pressure on Elasticsearch, or `1` for synchronous execution. |
 | *(flush timer)* | `elasticsearch.batchTickerDuration: 1s` *(default)* | Max wait before flushing a partially filled batch. |
-| *(checkpoint commit cadence)* | `elasticsearch.batchCommitTickerDuration: 5s` *(default)* | Periodic async checkpoint commit interval (`0s` = synchronous commit after every batch). Always force-flushed on rebalance/shutdown. |
+| *(checkpoint commit cadence)* | `checkpoint.type: auto`, `checkpoint.interval: 60s` *(defaults)* | `go-dcp`'s native periodic checkpoint interval (also saved on rebalance and shutdown). Set `checkpoint.type: manual` for synchronous commit after every batch. |
 | `[elasticsearch.typeDefaults]` `index` / `[[elasticsearch.type]]` | `elasticsearch.collectionIndexMapping` + `Mapper` | Collection-to-index map in YAML; prefix/regex rules move into `Mapper` (see [Section 3](#3-migrating-document-rules--java-extensions)). |
 | `[elasticsearch.rejectionLog]` `index = 'cbes-rejects'` | `elasticsearch.rejectionLog.index: cbes-rejects` | **Also** register `SetSinkResponseHandler(elasticsearch.NewRejectionLogSinkResponseHandler())` in Go. Supports `includeSource` and `targetCluster`. |
 | *(node sniffing)* | `elasticsearch.disableDiscoverNodesOnStart: false`, `discoverNodesInterval: 5m` | Auto-discovers nodes via `/_nodes/http`. |
@@ -167,7 +167,6 @@ elasticsearch:
   batchSizeLimit: 1000
   batchByteSizeLimit: 10mb
   batchTickerDuration: 1s
-  batchCommitTickerDuration: 5s
   concurrentRequest: 4 # set 2 to match CBES default concurrency
   retry:
     enabled: true

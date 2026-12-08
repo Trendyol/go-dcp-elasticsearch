@@ -39,17 +39,17 @@ func TestBulk_AddActionsRebalanceDedupAndStartBulk(t *testing.T) {
 	st := &stubTransport{responder: func(_ int) (*http.Response, error) {
 		return jsonResp(200, `{"errors":false}`), nil
 	}}
-	commitTick := 10 * time.Millisecond
+	cfg := &config.Config{Elasticsearch: config.Elasticsearch{
+		BatchTickerDuration:    10 * time.Millisecond,
+		BatchSizeLimit:         2,
+		BatchByteSizeLimit:     "10mb",
+		ConcurrentRequest:      1,
+		MaxRetries:             1,
+		CollectionIndexMapping: map[string]string{"_default": "idx"},
+	}}
+	cfg.Dcp.Checkpoint.Type = "manual"
 	b, err := NewBulk(
-		&config.Config{Elasticsearch: config.Elasticsearch{
-			BatchTickerDuration:       10 * time.Millisecond,
-			BatchCommitTickerDuration: &commitTick,
-			BatchSizeLimit:            2,
-			BatchByteSizeLimit:        "10mb",
-			ConcurrentRequest:         1,
-			MaxRetries:                1,
-			CollectionIndexMapping:    map[string]string{"_default": "idx"},
-		}},
+		cfg,
 		func() { commits.Add(1) },
 		map[string]*client.Client{"": esClientWithTransport(t, st)},
 		nil,
@@ -86,15 +86,16 @@ func TestBulk_AddActionsRebalanceDedupAndStartBulk(t *testing.T) {
 		t.Fatalf("expected un-flushed ProcessLatencyMs >= 10, got %d", b.SnapshotMetrics().ProcessLatencyMs)
 	}
 
-	// Second distinct key hits batchSizeLimit=2, flushes immediately, and runs all 3 queued acks.
+	// Second distinct key hits batchSizeLimit=2, flushes immediately, runs all 3 queued acks, and commits in manual mode.
 	b.AddActions(ctx, time.Now(), []document.ESActionDocument{
 		document.NewIndexAction([]byte("k2"), []byte(`{"v":3}`), nil),
 	}, "_default", true)
-	if st.calls() != 1 || acks.Load() != 3 {
-		t.Fatalf("expected immediate flush on batchSizeLimit with 3 acks, got calls=%d acks=%d", st.calls(), acks.Load())
+	if st.calls() != 1 || acks.Load() != 3 || commits.Load() != 1 {
+		t.Fatalf("expected immediate flush on batchSizeLimit with 3 acks and 1 commit, got calls=%d acks=%d commits=%d",
+			st.calls(), acks.Load(), commits.Load())
 	}
 
-	// StartBulk flushes buffered item via batchTicker and commits via batchCommitTicker (without manual flag override).
+	// StartBulk flushes buffered item via batchTicker and commits synchronously in manual mode.
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
@@ -106,7 +107,7 @@ func TestBulk_AddActionsRebalanceDedupAndStartBulk(t *testing.T) {
 	}, "_default", true)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for st.calls() < 2 || commits.Load() < 1 {
+	for st.calls() < 2 || commits.Load() < 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for StartBulk tick: calls=%d commits=%d", st.calls(), commits.Load())
 		}
@@ -121,12 +122,12 @@ func TestBulk_AddActionsRebalanceDedupAndStartBulk(t *testing.T) {
 	}
 }
 
-func TestBulk_StartCommitLoopSyncFanOutAndValidationPanics(t *testing.T) {
-	var commits atomic.Int32
+func TestBulk_CheckpointModesSyncFanOutAndValidationPanics(t *testing.T) {
+	var autoCommits atomic.Int32
 	st := &stubTransport{responder: func(_ int) (*http.Response, error) {
 		return jsonResp(200, `{"errors":false}`), nil
 	}}
-	bNoTick, err := NewBulk(
+	bAuto, err := NewBulk(
 		&config.Config{Elasticsearch: config.Elasticsearch{
 			BatchTickerDuration:    time.Hour,
 			BatchSizeLimit:         2,
@@ -138,7 +139,7 @@ func TestBulk_StartCommitLoopSyncFanOutAndValidationPanics(t *testing.T) {
 				"analytics": {CollectionIndexMapping: map[string]string{"events": "idx-events"}},
 			},
 		}},
-		func() { commits.Add(1) },
+		func() { autoCommits.Add(1) },
 		map[string]*client.Client{
 			"":          esClientWithTransport(t, st),
 			"analytics": esClientWithTransport(t, st),
@@ -148,43 +149,56 @@ func TestBulk_StartCommitLoopSyncFanOutAndValidationPanics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bNoTick.Close()
-
-	// StartCommitLoop with nil batchCommitTicker returns immediately.
-	bNoTick.StartCommitLoop()
+	defer bAuto.Close()
 
 	// count == 0 is a no-op.
-	bNoTick.ProcessBatch(0, nil, func() { t.Fatal("must not ack count=0") }, nil)
+	bAuto.ProcessBatch(0, nil, func() { t.Fatal("must not ack count=0") }, nil)
 
 	// Sync fan-out chunking (5 actions with BatchSizeLimit=2 -> 3 bulk requests).
-	bNoTick.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+	// Default checkpoint mode is auto (manualCommit == false): acks run, commits do not.
+	var batchCommitCalls atomic.Int32
+	var ackCalls atomic.Int32
+	bAuto.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
 		out := make([]document.ESActionDocument, 5)
 		for i := range out {
 			out[i] = document.NewIndexAction([]byte(fmt.Sprintf("f%d", i)), []byte(`{}`), nil)
 		}
 		return time.Now(), "_default", out
-	}, func() {}, nil)
-	if st.calls() != 3 {
-		t.Fatalf("expected 3 sync fan-out calls, got %d", st.calls())
+	}, func() { ackCalls.Add(1) }, func() { batchCommitCalls.Add(1) })
+	if st.calls() != 3 || ackCalls.Load() != 1 {
+		t.Fatalf("expected 3 sync fan-out calls and 1 ack, got calls=%d acks=%d", st.calls(), ackCalls.Load())
+	}
+	// Even under forceCommit or explicit FlushPendingCommit/CheckAndCommit, auto mode never invokes commit callbacks.
+	bAuto.SetForceCommit(true)
+	bAuto.hasUncommittedAcks.Store(true)
+	bAuto.FlushPendingCommit()
+	bAuto.CheckAndCommit()
+	bAuto.commitAfterAck(func() { batchCommitCalls.Add(1) })
+	if autoCommits.Load() != 0 || batchCommitCalls.Load() != 0 {
+		t.Fatalf("expected 0 commits in auto mode, got dcp=%d batch=%d", autoCommits.Load(), batchCommitCalls.Load())
 	}
 
 	// Named cluster collection mapping resolves cleanly.
-	if got := bNoTick.getIndexName("events", "", "analytics"); got != "idx-events" {
+	if got := bAuto.getIndexName("events", "", "analytics"); got != "idx-events" {
 		t.Fatalf("getIndexName = %q, want idx-events", got)
 	}
 
 	// Missing collection mapping panics.
 	assertBulkPanics(t, func() {
-		_ = bNoTick.getIndexName("unknown_col", "", "")
+		_ = bAuto.getIndexName("unknown_col", "", "")
 	})
 
 	// Unknown cluster key panics in prepareActionLocked.
 	assertBulkPanics(t, func() {
-		_ = bNoTick.prepareActionLocked(document.ESActionDocument{ClusterKey: "missing"}, time.Now(), "_default")
+		_ = bAuto.prepareActionLocked(document.ESActionDocument{ClusterKey: "missing"}, time.Now(), "_default")
 	})
 
-	// CheckAndCommit with nil commit callback is safe.
+	// Nil/empty FlushPendingCommit and CheckAndCommit are safe.
+	var nilBulk *Bulk
+	nilBulk.FlushPendingCommit()
+	nilBulk.CheckAndCommit()
 	(&Bulk{}).CheckAndCommit()
+	(&Bulk{manualCommit: true}).CheckAndCommit()
 
 	// Sync batch growth & oversized batchKeys shrink in resetBatchLocked.
 	raw := &Bulk{
@@ -205,40 +219,48 @@ func TestBulk_StartCommitLoopSyncFanOutAndValidationPanics(t *testing.T) {
 		t.Fatal("expected oversized arena and keys reset")
 	}
 
-	// StartCommitLoop with active ticker sets commitLoopRunning and defers commitAfterAck.
-	tick := 10 * time.Millisecond
-	var loopCommits atomic.Int32
-	bTick, err := NewBulk(
-		&config.Config{Elasticsearch: config.Elasticsearch{
-			BatchTickerDuration:       time.Hour,
-			BatchCommitTickerDuration: &tick,
-			MaxRetries:                1,
-		}},
-		func() { loopCommits.Add(1) },
+	// Explicit manual checkpoint mode (case-insensitive, trimmed) commits synchronously after every flushed batch
+	// and flushes pending acks on FlushPendingCommit.
+	var manualDcpCommits, manualBatchCommits atomic.Int32
+	manualCfg := &config.Config{Elasticsearch: config.Elasticsearch{
+		BatchTickerDuration:    time.Hour,
+		BatchSizeLimit:         10,
+		BatchByteSizeLimit:     "10mb",
+		ConcurrentRequest:      1,
+		MaxRetries:             1,
+		CollectionIndexMapping: map[string]string{"_default": "idx"},
+	}}
+	manualCfg.Dcp.Checkpoint.Type = " MANUAL "
+	bManual, err := NewBulk(
+		manualCfg,
+		func() { manualDcpCommits.Add(1) },
 		map[string]*client.Client{"": esClientWithTransport(t, st)},
 		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		bTick.StartCommitLoop()
-	}()
-	for !bTick.commitLoopRunning.Load() {
-		time.Sleep(time.Millisecond)
+	defer bManual.Close()
+	if !bManual.manualCommit {
+		t.Fatal("expected manualCommit=true for checkpoint.type=\" MANUAL \"")
 	}
-	bTick.commitAfterAck(func() { loopCommits.Add(1) })
-	deadline := time.Now().Add(2 * time.Second)
-	for loopCommits.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for StartCommitLoop flush")
+	bManual.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", []document.ESActionDocument{
+			document.NewIndexAction([]byte("m1"), []byte(`{}`), nil),
 		}
-		time.Sleep(5 * time.Millisecond)
+	}, func() {}, func() { manualBatchCommits.Add(1) })
+	bManual.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", nil
+	}, func() {}, nil)
+	if manualBatchCommits.Load() != 1 || manualDcpCommits.Load() != 1 {
+		t.Fatalf("expected 1 batch commit and 1 fallback dcp commit in manual mode, got batch=%d dcp=%d",
+			manualBatchCommits.Load(), manualDcpCommits.Load())
 	}
-	bTick.Close()
-	<-done
+	bManual.hasUncommittedAcks.Store(true)
+	bManual.FlushPendingCommit()
+	if manualDcpCommits.Load() != 2 {
+		t.Fatalf("expected FlushPendingCommit to commit pending acks in manual mode, got %d", manualDcpCommits.Load())
+	}
 }
 
 func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {

@@ -2,7 +2,7 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-elasticsearch/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-elasticsearch) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Trendyol/go-dcp-elasticsearch/badges/coverage.json)](https://github.com/Trendyol/go-dcp-elasticsearch/actions/workflows/build.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-elasticsearch.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-elasticsearch) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-elasticsearch)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-elasticsearch)
 
-Go alternative to [Elasticsearch Connect Couchbase](https://github.com/couchbase/couchbase-elasticsearch-connector), powered by [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once manual checkpoints).
+Go alternative to [Elasticsearch Connect Couchbase](https://github.com/couchbase/couchbase-elasticsearch-connector), powered by [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once checkpoints).
 
 See the [docs](docs/index.md) for a walkthrough or the [Java CBES migration guide](docs/09_migration_from_java_cbes_.md) when migrating from the Java connector.
 
@@ -73,7 +73,7 @@ Examples: [Struct Config](example/struct-config/main.go) · [File Config](exampl
 
 ## Configuration
 
-See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` is enforced to `"manual"` and unset `dcp.config.priority` defaults to `"high"`.
+See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` defaults to `"auto"` (periodic saves via `go-dcp`'s `checkpoint.interval`, default `60s`, plus rebalance and shutdown saves); set `checkpoint.type: manual` to commit synchronously after every flushed batch. Unset `dcp.config.priority` defaults to `"high"`.
 
 ### Elasticsearch (`elasticsearch.*`)
 
@@ -86,7 +86,6 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for
 | `batchSizeLimit` | int | `1000` | Max actions per bulk request. |
 | `batchByteSizeLimit` | int / string | `10mb` | Max byte size per bulk request. |
 | `batchTickerDuration` | duration | `1s` | Max wait before flushing a partial batch. |
-| `batchCommitTickerDuration` | *duration | `5s` | Periodic checkpoint commit interval (`0s` = commit every flush). |
 | `concurrentRequest` | int | `4` | Max in-flight bulk requests (`1` = synchronous). |
 | `compressionEnabled` | bool | `false` | Enable gzip request body compression. |
 | `maxConnsPerHost` | *int | `512` | Max concurrent connections per node. |

@@ -28,7 +28,21 @@ const (
 	schemeHTTP            = "http"
 	schemeHTTPS           = "https"
 	defaultDcpPriority    = config.DcpPriorityHigh
+	checkpointTypeManual  = "manual"
 )
+
+// NormalizeCheckpointType validates and normalizes checkpoint.type to "auto" or "manual".
+// Empty or whitespace-only values default to "auto".
+func NormalizeCheckpointType(cpType string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(cpType)) {
+	case "", config.CheckpointTypeAuto:
+		return config.CheckpointTypeAuto, nil
+	case checkpointTypeManual:
+		return checkpointTypeManual, nil
+	default:
+		return "", fmt.Errorf("checkpoint.type: invalid value %q (expected \"auto\" or \"manual\")", cpType)
+	}
+}
 
 func NormalizeClusterKey(clusterKey string) string {
 	s := strings.TrimSpace(clusterKey)
@@ -39,22 +53,21 @@ func NormalizeClusterKey(clusterKey string) string {
 }
 
 type Elasticsearch struct {
-	BatchByteSizeLimit        any                      `yaml:"batchByteSizeLimit"`
-	BatchCommitTickerDuration *time.Duration           `yaml:"batchCommitTickerDuration"`
-	CollectionIndexMapping    map[string]string        `yaml:"collectionIndexMapping"`
-	MaxConnsPerHost           *int                     `yaml:"maxConnsPerHost"`
-	MaxIdleConnDuration       *time.Duration           `yaml:"maxIdleConnDuration"`
-	ReadTimeout               *time.Duration           `yaml:"readTimeout"`
-	WriteTimeout              *time.Duration           `yaml:"writeTimeout"`
-	DialTimeout               *time.Duration           `yaml:"dialTimeout"`
-	MaxConnWaitTimeout        *time.Duration           `yaml:"maxConnWaitTimeout"`
-	MaxResponseBodySize       *int                     `yaml:"maxResponseBodySize"`
-	DiscoverNodesInterval     *time.Duration           `yaml:"discoverNodesInterval"`
-	Retry                     *Retry                   `yaml:"retry"`
-	TLS                       *TLS                     `yaml:"tls"`
-	Clusters                  map[string]Elasticsearch `yaml:"clusters"`
-	RejectionLog              RejectionLog             `yaml:"rejectionLog"`
-	Username                  string                   `yaml:"username"`
+	BatchByteSizeLimit     any                      `yaml:"batchByteSizeLimit"`
+	CollectionIndexMapping map[string]string        `yaml:"collectionIndexMapping"`
+	MaxConnsPerHost        *int                     `yaml:"maxConnsPerHost"`
+	MaxIdleConnDuration    *time.Duration           `yaml:"maxIdleConnDuration"`
+	ReadTimeout            *time.Duration           `yaml:"readTimeout"`
+	WriteTimeout           *time.Duration           `yaml:"writeTimeout"`
+	DialTimeout            *time.Duration           `yaml:"dialTimeout"`
+	MaxConnWaitTimeout     *time.Duration           `yaml:"maxConnWaitTimeout"`
+	MaxResponseBodySize    *int                     `yaml:"maxResponseBodySize"`
+	DiscoverNodesInterval  *time.Duration           `yaml:"discoverNodesInterval"`
+	Retry                  *Retry                   `yaml:"retry"`
+	TLS                    *TLS                     `yaml:"tls"`
+	Clusters               map[string]Elasticsearch `yaml:"clusters"`
+	RejectionLog           RejectionLog             `yaml:"rejectionLog"`
+	Username               string                   `yaml:"username"`
 	// Non-empty Password is redacted to "*****" in Elasticsearch.MarshalJSON, String, and LogValue.
 	Password                    string        `yaml:"password"`
 	TypeName                    string        `yaml:"typeName"`
@@ -434,7 +447,6 @@ func (es Elasticsearch) LogValue() slog.Value {
 // Clone returns a deep copy of Elasticsearch so callers and connector internals share no mutable state.
 func (es Elasticsearch) Clone() Elasticsearch {
 	cp := es
-	cp.BatchCommitTickerDuration = cloneDurationPtr(es.BatchCommitTickerDuration)
 	cp.MaxConnsPerHost = cloneIntPtr(es.MaxConnsPerHost)
 	cp.MaxIdleConnDuration = cloneDurationPtr(es.MaxIdleConnDuration)
 	cp.ReadTimeout = cloneDurationPtr(es.ReadTimeout)
@@ -530,11 +542,6 @@ func ApplyElasticsearchDefaults(es *Elasticsearch) {
 
 	if es.BatchByteSizeLimit == nil {
 		es.BatchByteSizeLimit = helpers.ResolveUnionIntOrStringValue("10mb")
-	}
-
-	if es.BatchCommitTickerDuration == nil {
-		duration := 5 * time.Second
-		es.BatchCommitTickerDuration = &duration
 	}
 
 	if es.ConcurrentRequest == 0 {
@@ -683,6 +690,9 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if _, err := NormalizeCheckpointType(c.Dcp.Checkpoint.Type); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -754,9 +764,6 @@ func validateBatchLimits(prefix string, es *Elasticsearch) error {
 	}
 	if es.BatchTickerDuration < 0 {
 		return fmt.Errorf("%s.batchTickerDuration: must be non-negative (got %v)", prefix, es.BatchTickerDuration)
-	}
-	if es.BatchCommitTickerDuration != nil && *es.BatchCommitTickerDuration < 0 {
-		return fmt.Errorf("%s.batchCommitTickerDuration: must be non-negative (got %v)", prefix, *es.BatchCommitTickerDuration)
 	}
 	if es.ConcurrentRequest < 0 || es.ConcurrentRequest > maxConcurrentRequest {
 		return fmt.Errorf("%s.concurrentRequest: must be between 0 and %d (got %d)", prefix, maxConcurrentRequest, es.ConcurrentRequest)

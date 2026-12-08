@@ -377,14 +377,16 @@ func TestBulk_CloseBoundsHungSyncFlushAndCommitPanicUnlocksAndPositionalErrors(t
 	}
 
 	// commitAfterAck panic must release commitMu via defer (no deadlock on FlushPendingCommit).
+	commitCfg := &config.Config{Elasticsearch: config.Elasticsearch{
+		BatchSizeLimit:         10,
+		BatchByteSizeLimit:     "10mb",
+		BatchTickerDuration:    time.Hour,
+		ConcurrentRequest:      1,
+		CollectionIndexMapping: map[string]string{"_default": "idx"},
+	}}
+	commitCfg.Dcp.Checkpoint.Type = "manual"
 	bCommit, err := NewBulk(
-		&config.Config{Elasticsearch: config.Elasticsearch{
-			BatchSizeLimit:         10,
-			BatchByteSizeLimit:     "10mb",
-			BatchTickerDuration:    time.Hour,
-			ConcurrentRequest:      1,
-			CollectionIndexMapping: map[string]string{"_default": "idx"},
-		}},
+		commitCfg,
 		func() {},
 		map[string]*client.Client{"": esClientWithTransport(t, &stubTransport{})},
 		nil,

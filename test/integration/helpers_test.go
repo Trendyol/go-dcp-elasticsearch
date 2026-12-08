@@ -389,15 +389,11 @@ func pickFreePort(t *testing.T) int {
 }
 
 func baseLiveConfig(env testEnv, groupName string, port int, esCfg config.Elasticsearch) config.Config {
-	commitZero := time.Duration(0)
 	if esCfg.BatchSizeLimit == 0 {
 		esCfg.BatchSizeLimit = 50
 	}
 	if esCfg.BatchTickerDuration == 0 {
 		esCfg.BatchTickerDuration = 100 * time.Millisecond
-	}
-	if esCfg.BatchCommitTickerDuration == nil {
-		esCfg.BatchCommitTickerDuration = &commitZero
 	}
 	if esCfg.ConcurrentRequest == 0 {
 		esCfg.ConcurrentRequest = 4
