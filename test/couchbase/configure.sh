@@ -39,7 +39,7 @@ for init_try in $(seq 1 15); do
     --cluster-username "$CB_USERNAME" \
     --cluster-password "$CB_PASSWORD" \
     --services data \
-    --cluster-ramsize 1024; then
+    --cluster-ramsize 1536; then
     init_ok=1
     break
   fi
@@ -53,7 +53,7 @@ fi
 
 couchbase-cli bucket-create -c 127.0.0.1 \
   --username "$CB_USERNAME" --password "$CB_PASSWORD" \
-  --bucket dcp-test --bucket-type couchbase --bucket-ramsize 512 \
+  --bucket dcp-test --bucket-type couchbase --bucket-ramsize 768 \
   --bucket-replica 0 --enable-flush 1 --wait
 
 couchbase-cli bucket-create -c 127.0.0.1 \
@@ -74,9 +74,37 @@ couchbase-cli collection-manage -c 127.0.0.1 \
   --username "$CB_USERNAME" --password "$CB_PASSWORD" \
   --bucket live-test --create-collection shop.orders
 
-cbimport json -c couchbase://127.0.0.1 -u "$CB_USERNAME" -p "$CB_PASSWORD" \
-  -b dcp-test -d file:///opt/couchbase/samples/travel-sample.zip -f sample \
-  --threads 4
+wait_bucket_ready() {
+  local bucket="$1"
+  local tries=0
+  until curl -sf --max-time 5 -u "${CB_USERNAME}:${CB_PASSWORD}" \
+    "http://127.0.0.1:8091/pools/default/buckets/${bucket}" \
+    | grep -q '"status":"healthy"'; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 60 ]; then
+      >&2 log "Timed out waiting for bucket ${bucket} to become healthy"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+import_ok=0
+for import_try in $(seq 1 5); do
+  wait_bucket_ready dcp-test
+  if cbimport json -c couchbase://127.0.0.1 -u "$CB_USERNAME" -p "$CB_PASSWORD" \
+    -b dcp-test -d file:///opt/couchbase/samples/travel-sample.zip -f sample \
+    --threads 2; then
+    import_ok=1
+    break
+  fi
+  >&2 log "cbimport attempt ${import_try} failed; waiting before retry ..."
+  sleep 3
+done
+if [ "$import_ok" -ne 1 ]; then
+  >&2 log "cbimport failed after retries"
+  exit 1
+fi
 
 # Wait for KV persistence queue on dcp-test to drain.
 drained=0
