@@ -244,7 +244,7 @@ During `Build()`, the connector verifies a mapper is configured and then runs:
    `rejectionLog.index`, and valid seed URLs (no control characters, valid port `1..65535`, no `@` in path, no query
    strings or fragments, `https://` required when TLS is configured, and no mixed `http://` + `https://` pools).
 
-For the full field-by-field table, see [README.md](../README.md#elasticsearch-specific-configuration).
+For the full field-by-field table, see [README.md](../README.md#configuration).
 
 ## Credential Redaction
 

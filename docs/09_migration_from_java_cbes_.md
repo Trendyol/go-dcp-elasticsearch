@@ -315,7 +315,7 @@ To avoid both a full backfill and scanning extra history:
 
 ## 6. Observability & Resource Sizing
 
-Update Prometheus scrape targets, dashboards, and alerts from CBES's Micrometer/Dropwizard names to `go-dcp` / `go-dcp-elasticsearch` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#exposed-metrics)):
+Update Prometheus scrape targets, dashboards, and alerts from CBES's Micrometer/Dropwizard names to `go-dcp` / `go-dcp-elasticsearch` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#metrics)):
 
 * **Throughput & errors:** `rate(cbgo_elasticsearch_connector_action_total_current[5m])` (labels: `action_type`, `result`, `index_name`) and `rate(cbgo_elasticsearch_connector_bulk_request_total[5m])` (labels: `cluster`, `result`).
 * **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_elasticsearch_connector_bulk_request_duration_seconds_bucket[5m]))` and `cbgo_elasticsearch_connector_latency_seconds`.
