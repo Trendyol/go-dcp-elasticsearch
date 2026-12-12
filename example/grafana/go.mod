@@ -10,7 +10,7 @@ require github.com/Trendyol/go-dcp-elasticsearch v0.0.0
 
 require (
 	github.com/Trendyol/go-dcp v1.4.3
-	github.com/couchbase/gocb/v2 v2.13.0
+	github.com/couchbase/gocb/v2 v2.13.1
 )
 
 require (
