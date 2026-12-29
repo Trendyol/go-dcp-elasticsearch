@@ -28,7 +28,7 @@ flowchart TD
     A0 -- "Flushes via" --> A5
     A4 -- "Partitioned & Deduplicated by" --> A5
     A5 -- "Sends Bulk API Requests via" --> A6
-    A5 -- "Calls OnBeforeBulk / OnSuccess / OnError / OnAfterBulk" --> A7
+    A5 -- "Calls OnBeforeBulk / OnSuccess / OnConflict / OnError / OnAfterBulk" --> A7
     A7 -- "Optional Rejection Log via" --> A6
     A5 -- "Acks & Commits Checkpoints After Flush" --> A0
 ```
@@ -44,3 +44,4 @@ flowchart TD
 7. [Elasticsearch Client](07_elasticsearch_client_.md)
 8. [Sink Response Handler](08_sink_response_handler_.md)
 9. [Migrating from Java CBES](09_migration_from_java_cbes_.md)
+10. [External Versioning and Conflict Policies](10_concurrency_and_versioning_.md)

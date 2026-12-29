@@ -42,6 +42,7 @@ elasticsearch:
   # batchByteSizeLimit: 10mb
   # concurrentRequest: 4            # max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`)
   # compressionEnabled: false
+  # versionConflictPolicy: strict   # "strict" (default) | "ignore_external" (inherited by clusters unless overridden)
 
   # Selective per-cluster retry (disabled by default)
   # retry:
@@ -160,6 +161,7 @@ type Elasticsearch struct {
 	MaxConnWaitTimeout          *time.Duration           `yaml:"maxConnWaitTimeout"`
 	MaxResponseBodySize         *int                     `yaml:"maxResponseBodySize"`
 	DiscoverNodesInterval       *time.Duration           `yaml:"discoverNodesInterval"`
+	VersionConflictPolicy       *VersionConflictPolicy   `yaml:"versionConflictPolicy"`
 	Retry                       *Retry                   `yaml:"retry"`
 	TLS                         *TLS                     `yaml:"tls"`
 	Clusters                    map[string]Elasticsearch `yaml:"clusters"`
@@ -216,15 +218,16 @@ During `Build()`, the connector verifies a mapper is configured and then runs:
    * `ConcurrentRequest`: `4` (max concurrent pipelined in-flight bulk requests)
    * `DiscoverNodesInterval`: `5m` (`0s` disables periodic polling)
    * `MaxRetries`: `math.MaxInt`
+   * `VersionConflictPolicy`: `"strict"` (valid values: `"strict"`, `"ignore_external"`)
    * When `Retry != nil && Retry.Enabled`, `ApplyRetryDefaults` sets:
      * `MaxRetries`: `3`
      * `RetryOnStatus`: `[429, 502, 503, 504]`
      * `InitialInterval`: `200ms`
      * `MaxInterval`: `5s`
-   * For each entry in `cfg.Elasticsearch.Clusters`: if `block.Retry == nil` and the default cluster has `Retry != nil`,
-     the named cluster inherits a **deep copy** of the default cluster's resolved `Retry` struct before
-     `ApplyElasticsearchDefaults` runs on it. (Batching limits and `typeName` are read only from the root
-     `elasticsearch` block.)
+   * For each entry in `cfg.Elasticsearch.Clusters`: named clusters that omit `Retry` or `VersionConflictPolicy` inherit
+     a **deep copy** of the default cluster's resolved `Retry` and `VersionConflictPolicy` before
+     `ApplyElasticsearchDefaults` runs on them (an explicit `"strict"` on a named cluster overrides `"ignore_external"`
+     on the root block). Batching limits and `typeName` are read only from the root `elasticsearch` block.
    * Transport defaults applied in `elasticsearch/client/client.go`:
      * `MaxConnsPerHost`: `fasthttp.DefaultMaxConnsPerHost` (`512`)
      * `MaxIdleConnDuration`: `fasthttp.DefaultMaxIdleConnDuration` (`10s`)

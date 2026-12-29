@@ -19,13 +19,14 @@ const (
 )
 
 type ESActionDocument struct {
-	EventTime  time.Time
-	ClusterKey string
-	Routing    *string
-	Type       EsAction
-	IndexName  string
-	Source     []byte
-	ID         []byte
+	EventTime   time.Time
+	ClusterKey  string
+	Routing     *string
+	Type        EsAction
+	IndexName   string
+	Source      []byte
+	ID          []byte
+	concurrency concurrencyMeta // unexported external-version metadata
 }
 ```
 
@@ -56,9 +57,9 @@ Field breakdown:
 
 > Note: When `elasticsearch.typeName` is configured, `"_type":"<typeName>"` is included in the bulk action header.
 
-## Constructor Helpers
+## Constructor Helpers & External Versioning Builders
 
-`elasticsearch/document/document.go` provides eight constructors:
+`elasticsearch/document/document.go` provides eight constructors (plus value-receiver external-version builders in `elasticsearch/document/concurrency.go`; see [Chapter 10](10_concurrency_and_versioning_.md)):
 
 | Function | Signature | Notes |
 |---|---|---|
@@ -71,12 +72,20 @@ Field breakdown:
 | `NewScriptUpdateAction` | `(id, script []byte, routing *string)` | `script` becomes the value of `"script"`. |
 | `NewScriptUpdateActionWithIndexName` | `(id, script []byte, routing *string, indexName string)` | Note `indexName` is the 4th parameter. |
 
-To route an action to a named cluster, set `ClusterKey` on the returned struct:
+To route an action to a named cluster or attach external versioning, chain on the returned struct:
 
 ```go
-action := document.NewIndexAction(event.Key, event.Value, nil)
+action := document.NewIndexAction(event.Key, event.Value, nil).
+	WithExternalVersionFromCAS(event.Cas).
+	WithConflictPolicy(document.ConflictPolicyIgnore)
 action.ClusterKey = "analytics"
 ```
+
+Fluent builders and inspectors (`elasticsearch/document/concurrency.go`):
+`WithExternalVersion(version)`, `WithExternalVersionFromCAS(cas)`, `WithExternalGTEVersion(version)`,
+`WithExternalGTEVersionFromCAS(cas)`, `WithConflictPolicy(policy)`, `ExternalVersion()`, `IsExternalGTE()`,
+`ConflictPolicy()`, `ValidateConcurrency()`, and `ExternalVersionFromCAS(cas)`. See
+[Chapter 10](10_concurrency_and_versioning_.md) for the full validation matrix.
 
 ## Example: `DefaultMapper`
 

@@ -319,7 +319,7 @@ Update Prometheus scrape targets, dashboards, and alerts from CBES's Micrometer/
 * **Throughput & errors:** `rate(cbgo_elasticsearch_connector_action_total_current[5m])` (labels: `action_type`, `result`, `index_name`) and `rate(cbgo_elasticsearch_connector_bulk_request_total[5m])` (labels: `cluster`, `result`).
 * **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_elasticsearch_connector_bulk_request_duration_seconds_bucket[5m]))` and `cbgo_elasticsearch_connector_latency_seconds`.
 * **Retries & backpressure:** `rate(cbgo_elasticsearch_connector_bulk_retry_total[5m])` (label: `reason` = `transport` | `status` | `item_status`) and `cbgo_elasticsearch_connector_bulk_in_flight_current`.
-* **Skipped actions:** `cbgo_elasticsearch_connector_action_skipped_total`.
+* **Skipped & conflict-ignored actions:** `rate(cbgo_elasticsearch_connector_action_skipped_total[5m])` and `rate(cbgo_elasticsearch_connector_action_conflict_ignored_total[5m])` (labels: `action_type`, `index_name`).
 * **DCP lag & rebalances (from `go-dcp`):** `cbgo_total_lag_current`, `cbgo_lag_current`, `cbgo_rebalancing_current`, `cbgo_checkpoint_save_total`.
 
 **Container sizing:** In 1M-document benchmarks (`batchSizeLimit: 1000`, `concurrentRequest: 4`), `go-dcp-elasticsearch` used ~`62 MiB` avg / `71 MiB` peak working-set memory and `0.53` CPU cores (compared to `~467–517 MiB` avg and `1.63–2.30` cores for Java CBES `4.4.17`). Start with comfortable memory headroom (e.g. `256–512 MiB` limit) and adjust upward if your documents are very large, `batchSizeLimit` / `batchByteSizeLimit` / `concurrentRequest` are raised, or `dcp.prefetch.enabled: true` is turned on.
@@ -337,3 +337,5 @@ Update Prometheus scrape targets, dashboards, and alerts from CBES's Micrometer/
 * [ ] Prometheus alerts and Grafana dashboards are updated to `cbgo_*` metrics (see [example/grafana](../example/grafana)).
 
 Back to [Tutorial Index](index.md) or [README.md](../README.md).
+
+[Next Chapter: External Versioning and Conflict Policies](10_concurrency_and_versioning_.md)

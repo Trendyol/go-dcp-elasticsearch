@@ -15,7 +15,7 @@ A `couchbase.Event` is a snapshot of a single document change inside your Couchb
 * **Document payload (`Value`)** — the document body as `[]byte` for **mutations** and **deletions** (e.g. `item.Value`, when present on delete events), and `nil` for **expirations**.
 * **Change kind flags (`IsMutated`, `IsDeleted`, `IsExpired`)** — exactly one flag is `true`.
 * **Scope & Collection (`ScopeName`, `CollectionName`)** — the Couchbase scope and collection that produced the event.
-* **Ordering & version metadata (`Cas`, `VbID`, `SeqNo`, `RevNo`)** — useful for ordering, filtering, or versioning.
+* **Ordering & version metadata (`Cas`, `VbID`, `SeqNo`, `RevNo`)** — useful for ordering, filtering, or external versioning via `WithExternalVersionFromCAS` (`Cas` is populated on mutations, deletions, and expirations even when `Value == nil`; see [Chapter 10](10_concurrency_and_versioning_.md)).
 * **Timestamp (`EventTime`)** — when the event occurred in Couchbase.
 * **Helpers (`ElasticsearchClient`, `ListenerTrace`)** — the default Elasticsearch client (`esClients[""]`) and an
   always non-nil `tracing.ListenerTrace` for creating child tracing spans.
