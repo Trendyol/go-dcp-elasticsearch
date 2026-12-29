@@ -126,7 +126,7 @@ func Test_requestFuncWithRetry_RetryableItemThenSuccess(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientForServer(t, srv.URL), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1"), indexItem("2")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1"), indexItem("2")}, b.esClients[""], fastRetry())()
 	if err != nil {
 		t.Fatalf("expected success after retry, got %v", err)
 	}
@@ -158,7 +158,7 @@ func Test_requestFuncWithRetry_TerminalNotRetried(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientForServer(t, srv.URL), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err == nil {
 		t.Fatal("expected error for terminal failure")
 	}
@@ -190,7 +190,7 @@ func Test_requestFuncWithRetry_MoreItemsThanSubmitted(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientForServer(t, srv.URL), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err == nil {
 		t.Fatal("expected error for the terminal item")
 	}
@@ -216,7 +216,7 @@ func Test_requestFuncWithRetry_ExhaustsRetries(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientForServer(t, srv.URL), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err == nil {
 		t.Fatal("expected error after exhausting retries")
 	}
@@ -362,7 +362,7 @@ func Test_requestFunc_UnauthorizedPanics(t *testing.T) {
 
 	defer assertUnauthorizedPanic(t, st, handler)
 
-	_ = b.requestFunc(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], 1)()
+	_ = b.requestFunc(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], 1)()
 }
 
 func Test_requestFuncWithRetry_UnauthorizedPanics(t *testing.T) {
@@ -372,7 +372,7 @@ func Test_requestFuncWithRetry_UnauthorizedPanics(t *testing.T) {
 
 	defer assertUnauthorizedPanic(t, st, handler)
 
-	_ = b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	_ = b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 }
 
 func Test_requestFuncWithRetry_WholeResponseRetryableStatus(t *testing.T) {
@@ -385,7 +385,7 @@ func Test_requestFuncWithRetry_WholeResponseRetryableStatus(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientWithTransport(t, st), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err != nil {
 		t.Fatalf("retryable whole-response status must recover, got %v", err)
 	}
@@ -404,7 +404,7 @@ func Test_requestFuncWithRetry_TransportErrorRetried(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientWithTransport(t, st), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err != nil {
 		t.Fatalf("retryable transport error must recover, got %v", err)
 	}
@@ -420,7 +420,7 @@ func Test_requestFuncWithRetry_ParseErrorIsTerminal(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientWithTransport(t, st), handler)
 
-	err := b.requestFuncWithRetry(0, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("1")}, b.esClients[""], fastRetry())()
 	if err == nil {
 		t.Fatal("unparseable response must be surfaced as error")
 	}
@@ -452,7 +452,7 @@ func Test_requestFuncWithRetry_PartialRetryIndexMapping(t *testing.T) {
 	handler := &recordingHandler{}
 	b := buildBulk(esClientWithTransport(t, st), handler)
 
-	err := b.requestFuncWithRetry(0,
+	err := b.requestFuncWithRetry(config.VersionConflictPolicyStrict,
 		[]*elasticsearch.BatchItem{indexItem("1"), indexItem("2"), indexItem("3")},
 		b.esClients[""], fastRetry())()
 	if err == nil {

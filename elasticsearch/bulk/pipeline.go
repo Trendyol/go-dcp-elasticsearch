@@ -21,6 +21,16 @@ func maxRetainedSliceCap(sizeLimit int) int {
 	return defaultMaxRetainedKeys
 }
 
+// detachedSliceCap keeps retained-handler resets proportional to the batch that
+// actually ran, avoiding a full batchSizeLimit allocation for every 1-item
+// ordered flush.
+func detachedSliceCap(sizeLimit, completedLen int, detach bool) int {
+	if detach && sizeLimit > 0 && completedLen < sizeLimit/4 {
+		return max(completedLen, 0)
+	}
+	return max(sizeLimit, 0)
+}
+
 type batchSlot struct {
 	latestEventTime time.Time
 	ndjsonArena     []byte
@@ -50,20 +60,21 @@ func (s *batchSlot) shouldFlush(sizeLimit, byteLimit int) bool {
 
 func (s *batchSlot) reset(sizeLimit int, detach bool) {
 	maxCap := maxRetainedSliceCap(sizeLimit)
+	nextCap := detachedSliceCap(sizeLimit, len(s.actions), detach)
 	if detach || cap(s.batch) > maxCap {
-		s.batch = make([]*dcpElasticsearch.BatchItem, 0, max(sizeLimit, 0))
+		s.batch = make([]*dcpElasticsearch.BatchItem, 0, nextCap)
 	} else {
 		clear(s.batch)
 		s.batch = s.batch[:0]
 	}
 	if detach || cap(s.batchItems) > maxCap {
-		s.batchItems = make([]dcpElasticsearch.BatchItem, 0, max(sizeLimit, 0))
+		s.batchItems = make([]dcpElasticsearch.BatchItem, 0, nextCap)
 	} else {
 		clear(s.batchItems)
 		s.batchItems = s.batchItems[:0]
 	}
 	if detach || cap(s.actions) > maxCap {
-		s.actions = make([]document.ESActionDocument, 0, max(sizeLimit, 0))
+		s.actions = make([]document.ESActionDocument, 0, nextCap)
 	} else {
 		clear(s.actions)
 		s.actions = s.actions[:0]

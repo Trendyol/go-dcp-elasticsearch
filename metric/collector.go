@@ -12,17 +12,18 @@ import (
 type Collector struct {
 	bulk *bulk.Bulk
 
-	processLatency            *prometheus.Desc
-	processLatencySeconds     *prometheus.Desc
-	bulkRequestProcessLatency *prometheus.Desc
-	bulkRequestDuration       *prometheus.Desc
-	bulkRequestSize           *prometheus.Desc
-	bulkRequestByteSize       *prometheus.Desc
-	bulkRequestTotal          *prometheus.Desc
-	bulkRetryTotal            *prometheus.Desc
-	bulkInFlight              *prometheus.Desc
-	actionCounter             *prometheus.Desc
-	actionSkippedTotal        *prometheus.Desc
+	processLatency             *prometheus.Desc
+	processLatencySeconds      *prometheus.Desc
+	bulkRequestProcessLatency  *prometheus.Desc
+	bulkRequestDuration        *prometheus.Desc
+	bulkRequestSize            *prometheus.Desc
+	bulkRequestByteSize        *prometheus.Desc
+	bulkRequestTotal           *prometheus.Desc
+	bulkRetryTotal             *prometheus.Desc
+	bulkInFlight               *prometheus.Desc
+	actionCounter              *prometheus.Desc
+	actionSkippedTotal         *prometheus.Desc
+	actionConflictIgnoredTotal *prometheus.Desc
 }
 
 func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
@@ -41,6 +42,7 @@ func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
 		s.bulkInFlight,
 		s.actionCounter,
 		s.actionSkippedTotal,
+		s.actionConflictIgnoredTotal,
 	}
 	for _, d := range descs {
 		if d != nil {
@@ -115,6 +117,10 @@ func (s *Collector) Collect(ch chan<- prometheus.Metric) {
 	for _, a := range snap.Actions {
 		emitConstMetric(ch, s.actionCounter, prometheus.CounterValue, float64(a.Count), a.ActionType, a.Result, a.IndexName)
 	}
+
+	for _, c := range snap.ConflictIgnored {
+		emitConstMetric(ch, s.actionConflictIgnoredTotal, prometheus.CounterValue, float64(c.Count), c.ActionType, c.IndexName)
+	}
 }
 
 func newDesc(subsystem, name, help string, labels ...string) *prometheus.Desc {
@@ -151,17 +157,19 @@ func NewMetricCollector(bulk *bulk.Bulk) *Collector {
 		bulkRequestSize: newDesc(
 			"elasticsearch_connector_bulk_request_size",
 			"current",
-			"Number of non-skipped actions sent in the latest Elasticsearch bulk flush.",
+			"Number of non-skipped actions in the latest non-empty bulk flush, including locally rejected actions.",
 		),
 		bulkRequestByteSize: newDesc(
 			"elasticsearch_connector_bulk_request_byte_size",
 			"current",
-			"Encoded NDJSON payload size in bytes sent in the latest Elasticsearch bulk flush.",
+			"Encoded NDJSON payload size in bytes for non-skipped actions in the latest non-empty bulk flush, "+
+				"before locally rejected actions are filtered out.",
 		),
 		bulkRequestTotal: newDesc(
 			"elasticsearch_connector_bulk_request",
 			"total",
-			"Total Elasticsearch bulk partition requests completed by cluster and outcome.",
+			"Total completed Elasticsearch bulk partitions by cluster and outcome, including local validation failures; "+
+				"retries count toward the same partition.",
 			"cluster", "result",
 		),
 		bulkRetryTotal: newDesc(
@@ -185,6 +193,12 @@ func NewMetricCollector(bulk *bulk.Bulk) *Collector {
 			"elasticsearch_connector_action_skipped",
 			"total",
 			"Total Elasticsearch actions skipped via BatchItem.MarkSkipped in OnBeforeBulk.",
+		),
+		actionConflictIgnoredTotal: newDesc(
+			"elasticsearch_connector_action_conflict_ignored",
+			"total",
+			"Total Elasticsearch actions whose 409 version conflicts were ignored by policy, by action type and target index.",
+			"action_type", "index_name",
 		),
 	}
 }

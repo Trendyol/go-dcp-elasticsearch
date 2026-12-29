@@ -364,3 +364,18 @@ func TestRejectionLogSinkResponseHandler_ErrorPanics(t *testing.T) {
 		}
 	})
 }
+
+func TestVersionConflictError(t *testing.T) {
+	var nilErr *VersionConflictError
+	if nilErr.Error() != "" {
+		t.Fatalf("expected empty string for nil VersionConflictError, got %q", nilErr.Error())
+	}
+	noReason := &VersionConflictError{Status: 409, Type: "version_conflict_engine_exception"}
+	if got := noReason.Error(); got != "elasticsearch version conflict (409 version_conflict_engine_exception)" {
+		t.Fatalf("unexpected Error() without reason: %q", got)
+	}
+	withReason := &VersionConflictError{Status: 409, Type: "version_conflict_engine_exception", Reason: "current [5] > [4]"}
+	if got := withReason.Error(); !strings.Contains(got, "current [5] > [4]") {
+		t.Fatalf("unexpected Error() with reason: %q", got)
+	}
+}

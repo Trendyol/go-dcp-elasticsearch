@@ -138,7 +138,12 @@ func Test_sendBatch_SkippedItemsExcludedFromSizeAndEmptyBatchNotSent(t *testing.
 		t.Fatalf("expected 1 HTTP call, got %d", st.calls())
 	}
 	snap := b.SnapshotMetrics()
-	wantBytes := int64(len(appendEsActionJSON(nil, []byte("1"), document.Index, "idx", nil, []byte(`{"v":1}`), nil)))
+	wantBytes := int64(len(appendActionJSON(nil, &document.ESActionDocument{
+		ID:        []byte("1"),
+		Type:      document.Index,
+		IndexName: "idx",
+		Source:    []byte(`{"v":1}`),
+	}, nil)))
 	if snap.BulkRequestSize != 1 || snap.BulkRequestByteSize != wantBytes {
 		t.Fatalf("expected sent size=1 bytes=%d, got size=%d bytes=%d", wantBytes, snap.BulkRequestSize, snap.BulkRequestByteSize)
 	}
@@ -376,5 +381,63 @@ func Test_MultiCluster_AllSkippedPartitionDoesNotSendOrCount(t *testing.T) {
 	if snap.ClusterRequests[0].Cluster != "default" || snap.ClusterRequests[0].Success != 1 ||
 		snap.ClusterRequests[1].Cluster != "analytics" || snap.ClusterRequests[1].Success != 0 || snap.ClusterRequests[1].Error != 0 {
 		t.Fatalf("unexpected cluster requests: %+v", snap.ClusterRequests)
+	}
+}
+
+func TestSnapshotMetrics_ConflictIgnoredBoundingAndActionTypeMapping(t *testing.T) {
+	b, err := NewBulk(&config.Config{Elasticsearch: config.Elasticsearch{
+		BatchTickerDuration: time.Hour,
+	}}, func() {}, map[string]*client.Client{"": {}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Zero series before first conflict.
+	if got := b.SnapshotMetrics().ConflictIgnored; len(got) != 0 {
+		t.Fatalf("expected 0 ConflictIgnored entries before first conflict, got %+v", got)
+	}
+
+	// External conflict suppression only applies to Index ("index") and Delete ("delete");
+	// DocUpdate and ScriptUpdate are no-ops.
+	b.LockMetrics()
+	b.countConflictIgnoredLocked(&document.ESActionDocument{Type: document.Index, IndexName: "idx-a"})
+	b.countConflictIgnoredLocked(&document.ESActionDocument{Type: document.DocUpdate, IndexName: "idx-a"})
+	b.countConflictIgnoredLocked(&document.ESActionDocument{Type: document.ScriptUpdate, IndexName: "idx-a"})
+	b.countConflictIgnoredLocked(&document.ESActionDocument{Type: document.Delete, IndexName: "idx-a"})
+	for i := range 1005 {
+		b.countConflictIgnoredLocked(&document.ESActionDocument{Type: document.Index, IndexName: "dyn-" + time.Duration(i).String()})
+	}
+	b.UnlockMetrics()
+
+	snap := b.SnapshotMetrics()
+	var deleteCount, idxACount, overflowCount int64
+	var indexSeries int
+	for i, c := range snap.ConflictIgnored {
+		if i > 0 {
+			prev := snap.ConflictIgnored[i-1]
+			if prev.ActionType > c.ActionType || (prev.ActionType == c.ActionType && prev.IndexName > c.IndexName) {
+				t.Fatalf("ConflictIgnored not sorted at %d: %+v > %+v", i, prev, c)
+			}
+		}
+		switch {
+		case c.ActionType == "delete" && c.IndexName == "idx-a":
+			deleteCount = c.Count
+		case c.ActionType == "index" && c.IndexName == "idx-a":
+			idxACount = c.Count
+			indexSeries++
+		case c.ActionType == "index" && c.IndexName == overflowIndexLabel:
+			overflowCount = c.Count
+			indexSeries++
+		case c.ActionType == "index":
+			indexSeries++
+		}
+	}
+	if idxACount != 1 || deleteCount != 1 {
+		t.Fatalf("expected index/idx-a=1 and delete/idx-a=1, got %d and %d", idxACount, deleteCount)
+	}
+	if indexSeries != maxTrackedIndexLabels+1 || overflowCount != 6 {
+		t.Fatalf("expected %d bounded index series with overflow=6, got series=%d overflow=%d",
+			maxTrackedIndexLabels+1, indexSeries, overflowCount)
 	}
 }

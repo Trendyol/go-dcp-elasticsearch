@@ -52,6 +52,13 @@ func NormalizeClusterKey(clusterKey string) string {
 	return s
 }
 
+type VersionConflictPolicy string
+
+const (
+	VersionConflictPolicyStrict         VersionConflictPolicy = "strict"
+	VersionConflictPolicyIgnoreExternal VersionConflictPolicy = "ignore_external"
+)
+
 type Elasticsearch struct {
 	BatchByteSizeLimit     any                      `yaml:"batchByteSizeLimit"`
 	CollectionIndexMapping map[string]string        `yaml:"collectionIndexMapping"`
@@ -63,6 +70,7 @@ type Elasticsearch struct {
 	MaxConnWaitTimeout     *time.Duration           `yaml:"maxConnWaitTimeout"`
 	MaxResponseBodySize    *int                     `yaml:"maxResponseBodySize"`
 	DiscoverNodesInterval  *time.Duration           `yaml:"discoverNodesInterval"`
+	VersionConflictPolicy  *VersionConflictPolicy   `yaml:"versionConflictPolicy"`
 	Retry                  *Retry                   `yaml:"retry"`
 	TLS                    *TLS                     `yaml:"tls"`
 	Clusters               map[string]Elasticsearch `yaml:"clusters"`
@@ -166,6 +174,14 @@ func cloneDurationPtr(p *time.Duration) *time.Duration {
 }
 
 func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneVersionConflictPolicyPtr(p *VersionConflictPolicy) *VersionConflictPolicy {
 	if p == nil {
 		return nil
 	}
@@ -455,6 +471,7 @@ func (es Elasticsearch) Clone() Elasticsearch {
 	cp.MaxConnWaitTimeout = cloneDurationPtr(es.MaxConnWaitTimeout)
 	cp.MaxResponseBodySize = cloneIntPtr(es.MaxResponseBodySize)
 	cp.DiscoverNodesInterval = cloneDurationPtr(es.DiscoverNodesInterval)
+	cp.VersionConflictPolicy = cloneVersionConflictPolicyPtr(es.VersionConflictPolicy)
 	cp.Urls = slices.Clone(es.Urls)
 	if es.CollectionIndexMapping != nil {
 		cp.CollectionIndexMapping = maps.Clone(es.CollectionIndexMapping)
@@ -557,6 +574,11 @@ func ApplyElasticsearchDefaults(es *Elasticsearch) {
 		es.MaxRetries = math.MaxInt
 	}
 
+	if es.VersionConflictPolicy == nil {
+		policy := VersionConflictPolicyStrict
+		es.VersionConflictPolicy = &policy
+	}
+
 	if es.Retry != nil && es.Retry.Enabled {
 		ApplyRetryDefaults(es.Retry)
 	}
@@ -617,6 +639,9 @@ func (c *Config) ApplyDefaults() {
 		// cluster's resolved retry settings so clusters never share mutable state.
 		if block.Retry == nil && c.Elasticsearch.Retry != nil {
 			block.Retry = c.Elasticsearch.Retry.clone()
+		}
+		if block.VersionConflictPolicy == nil && c.Elasticsearch.VersionConflictPolicy != nil {
+			block.VersionConflictPolicy = cloneVersionConflictPolicyPtr(c.Elasticsearch.VersionConflictPolicy)
 		}
 		ApplyElasticsearchDefaults(&block)
 		c.Elasticsearch.Clusters[name] = block
@@ -707,6 +732,9 @@ func validateElasticsearchBlock(prefix string, es *Elasticsearch, isNamed bool) 
 		return err
 	}
 	if err := validateRetryConfig(prefix, es.Retry); err != nil {
+		return err
+	}
+	if err := validateVersionConflictPolicy(prefix, es.VersionConflictPolicy); err != nil {
 		return err
 	}
 	if err := validateTLSConfig(prefix, es.TLS); err != nil {
@@ -845,6 +873,21 @@ func validateRetryConfig(prefix string, r *Retry) error {
 		}
 	}
 	return nil
+}
+
+func validateVersionConflictPolicy(prefix string, policy *VersionConflictPolicy) error {
+	if policy == nil {
+		return nil
+	}
+	switch *policy {
+	case VersionConflictPolicyStrict, VersionConflictPolicyIgnoreExternal:
+		return nil
+	default:
+		return fmt.Errorf(
+			"%s.versionConflictPolicy: invalid value %q (expected %q or %q)",
+			prefix, *policy, VersionConflictPolicyStrict, VersionConflictPolicyIgnoreExternal,
+		)
+	}
 }
 
 func validateTLSConfig(prefix string, t *TLS) error {

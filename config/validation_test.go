@@ -350,6 +350,20 @@ func TestConfig_ValidateRejectsInvalidInputsAndRedactsURLs(t *testing.T) {
 			d := time.Duration(math.MaxInt64)
 			c.Elasticsearch.DiscoverNodesInterval = &d
 		}},
+		{"invalid_root_version_conflict_policy", func(c *Config) {
+			bad := VersionConflictPolicy("ignore")
+			c.Elasticsearch.VersionConflictPolicy = &bad
+		}},
+		{"empty_root_version_conflict_policy", func(c *Config) {
+			bad := VersionConflictPolicy("")
+			c.Elasticsearch.VersionConflictPolicy = &bad
+		}},
+		{"invalid_cluster_version_conflict_policy", func(c *Config) {
+			bad := VersionConflictPolicy("bogus")
+			c.Elasticsearch.Clusters = map[string]Elasticsearch{
+				"analytics": {Urls: []string{"http://es2:9200"}, VersionConflictPolicy: &bad},
+			}
+		}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

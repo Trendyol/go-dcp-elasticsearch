@@ -55,6 +55,13 @@ type ActionMetricCount struct {
 	Count      int64
 }
 
+// ConflictIgnoredMetricCount is a single snapshot entry for cbgo_elasticsearch_connector_action_conflict_ignored_total.
+type ConflictIgnoredMetricCount struct {
+	ActionType string
+	IndexName  string
+	Count      int64
+}
+
 // ClusterRequestMetricCount is a single per-cluster snapshot entry for cbgo_elasticsearch_connector_bulk_request_total.
 type ClusterRequestMetricCount struct {
 	Cluster string
@@ -67,6 +74,7 @@ type MetricSnapshot struct {
 	ProcessLatencyHistogram      HistogramSnapshot
 	BulkRequestDurationHistogram HistogramSnapshot
 	Actions                      []ActionMetricCount
+	ConflictIgnored              []ConflictIgnoredMetricCount
 	ClusterRequests              []ClusterRequestMetricCount
 	ProcessLatencyMs             int64
 	BulkRequestProcessLatencyMs  int64
@@ -183,6 +191,21 @@ func appendActionCounts(dst []ActionMetricCount, actionType, result string, m ma
 	return dst
 }
 
+func appendConflictIgnoredCounts(
+	dst []ConflictIgnoredMetricCount,
+	actionType string,
+	m map[string]int64,
+) []ConflictIgnoredMetricCount {
+	for indexName, count := range m {
+		dst = append(dst, ConflictIgnoredMetricCount{
+			ActionType: actionType,
+			IndexName:  indexName,
+			Count:      count,
+		})
+	}
+	return dst
+}
+
 // SnapshotMetrics copies all bulk metric fields so Prometheus scrapes do not hold LockMetrics across channel sends.
 func (b *Bulk) SnapshotMetrics() MetricSnapshot {
 	var snap MetricSnapshot
@@ -218,6 +241,20 @@ func (b *Bulk) SnapshotMetrics() MetricSnapshot {
 				return actions[i].IndexName < actions[j].IndexName
 			})
 			snap.Actions = actions
+		}
+
+		conflictTotal := len(m.IndexingConflictActionCounter) + len(m.DeletionConflictActionCounter)
+		if conflictTotal > 0 {
+			conflicts := make([]ConflictIgnoredMetricCount, 0, conflictTotal)
+			conflicts = appendConflictIgnoredCounts(conflicts, "index", m.IndexingConflictActionCounter)
+			conflicts = appendConflictIgnoredCounts(conflicts, "delete", m.DeletionConflictActionCounter)
+			sort.Slice(conflicts, func(i, j int) bool {
+				if conflicts[i].ActionType != conflicts[j].ActionType {
+					return conflicts[i].ActionType < conflicts[j].ActionType
+				}
+				return conflicts[i].IndexName < conflicts[j].IndexName
+			})
+			snap.ConflictIgnored = conflicts
 		}
 	}
 	b.UnlockMetrics()

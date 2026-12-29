@@ -266,11 +266,50 @@ func TestBulk_CheckpointModesSyncFanOutAndValidationPanics(t *testing.T) {
 func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 	// "items" field appearing BEFORE "errors": true must still capture item errors.
 	payload := []byte(`{"items":[{"index":{"_index":"idx","_id":"1","status":201}},` +
-		`{"delete":{"_index":"idx","_id":"2","status":400,"error":{"type":"bad"}}},` +
-		`{"meta":"not-an-obj"}],"took":3,"errors":true}`)
+		`{"delete":{"_index":"idx","_id":"2","status":400,"error":{"type":"bad"}}}],"took":3,"errors":true}`)
 	errs, err := parseBulkItemErrorsBytes(payload)
 	if err != nil || len(errs) != 1 || errs[0].id != "2" || errs[0].position != 1 || errs[0].status != 400 {
 		t.Fatalf("unexpected parsed errors: errs=%+v err=%v", errs, err)
+	}
+
+	// Unknown, missing, or multiple operations in a single item are malformed responses.
+	for name, body := range map[string]string{
+		"unknown_operation":   `{"errors":true,"items":[{"unknown":{"status":500,"error":{"type":"x"}}}]}`,
+		"missing_operation":   `{"errors":true,"items":[{}]}`,
+		"multiple_operations": `{"errors":true,"items":[{"index":{"status":409,"error":{"type":"version_conflict_engine_exception"}},"delete":{"status":500,"error":{"type":"internal_server_error"}}}]}`,
+	} {
+		if _, err := parseBulkItemErrorsBytesWithCount([]byte(body), 1); err == nil {
+			t.Fatalf("expected malformed-response error for %s (%s)", name, body)
+		}
+	}
+
+	// A single item with only a non-object unknown sibling has no known operation and stays malformed.
+	metaOnly := `{"errors":true,"items":[{"meta":"not-an-obj"}]}`
+	for _, expectedCount := range []int{-1, 1} {
+		if _, err := parseBulkItemErrorsBytesWithCount([]byte(metaOnly), expectedCount); err == nil {
+			t.Fatalf("expected malformed-response error for operation-less item with expectedCount=%d", expectedCount)
+		}
+	}
+
+	// A failed known operation alongside an unknown sibling remains an item error
+	// with conflict ignore disabled (errType cleared) rather than a malformed response.
+	for name, tc := range map[string]struct {
+		body   string
+		status int
+	}{
+		"unknown_with_known": {
+			body:   `{"errors":true,"items":[{"index":{"status":409,"error":{"type":"version_conflict_engine_exception"}},"unknown":{"status":500,"error":{"type":"internal_server_error"}}}]}`,
+			status: 409,
+		},
+		"non_object_operation": {
+			body:   `{"errors":true,"items":[{"index":{"status":500,"error":{"type":"x"}},"meta":"not-an-obj"}]}`,
+			status: 500,
+		},
+	} {
+		errs, err := parseBulkItemErrorsBytesWithCount([]byte(tc.body), 1)
+		if err != nil || len(errs) != 1 || errs[0].errType != "" || errs[0].status != tc.status {
+			t.Fatalf("unexpected %s parse: errs=%+v err=%v", name, errs, err)
+		}
 	}
 
 	// Non-object element inside items array must fail explicitly rather than being skipped as success.
@@ -304,7 +343,7 @@ func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 	}
 
 	// Nil response handling.
-	if _, err := hasResponseError(nil, nil); err == nil {
+	if _, _, err := hasResponseError(nil, nil, config.VersionConflictPolicyStrict); err == nil {
 		t.Fatal("expected error for nil response in hasResponseError")
 	}
 	if _, err := parseBulkItemErrors(nil); err == nil {
@@ -313,7 +352,7 @@ func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 
 	// joinItemErrors fails all submitted actions when position is out of range.
 	submitted := []*document.ESActionDocument{{ID: []byte("a"), IndexName: "idx", Type: document.Index}}
-	ivd, err := joinItemErrors([]bulkItemError{{position: 99, id: "x", index: "idx", msg: "boom\n"}}, submitted)
+	ivd, _, err := joinItemErrors([]bulkItemError{{position: 99, id: "x", index: "idx", msg: "boom\n"}}, submitted, config.VersionConflictPolicyStrict)
 	if err == nil || !strings.Contains(ivd[0], "out of range") {
 		t.Fatalf("unexpected out-of-range joinItemErrors: ivd=%v err=%v", ivd, err)
 	}
@@ -323,7 +362,7 @@ func TestBulk_ParseEdgeCasesBackoffAndNilGuards(t *testing.T) {
 	b := buildBulk(esClientWithTransport(t, &stubTransport{responder: func(_ int) (*http.Response, error) {
 		return jsonResp(http.StatusOK, `{"errors":false}`), nil
 	}}), handler)
-	if err := b.requestFunc(0, []*elasticsearch.BatchItem{indexItem("z")}, b.esClients[""], 0)(); err != nil {
+	if err := b.requestFunc(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{indexItem("z")}, b.esClients[""], 0)(); err != nil {
 		t.Fatalf("expected single attempt when maxRetries == 0, got %v", err)
 	}
 	if len(handler.success) != 1 || b.metric.IndexingSuccessActionCounter["idx"] != 1 {

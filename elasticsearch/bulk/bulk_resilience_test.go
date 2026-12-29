@@ -28,15 +28,14 @@ import (
 func TestNDJSON_EscapingAndMultilineCompaction(t *testing.T) {
 	routing := "r\"1\n2\\3"
 	pretty := []byte("{\n  \"a\": 1,\n  \"msg\": \"line1\\nline2\"\n}\n")
-	raw := appendEsActionJSON(
-		nil,
-		[]byte("id\\\"\n\r\x00"),
-		document.Index,
-		"idx\"name\n",
-		&routing,
-		pretty,
-		[]byte("t\"p\n"),
-	)
+	act := document.ESActionDocument{
+		ID:        []byte("id\\\"\n\r\x00"),
+		Type:      document.Index,
+		IndexName: "idx\"name\n",
+		Routing:   &routing,
+		Source:    pretty,
+	}
+	raw := appendActionJSON(nil, &act, []byte("t\"p\n"))
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("expected strictly 2 NDJSON lines, got %d:\n%s", len(lines), raw)
@@ -54,14 +53,21 @@ func TestNDJSON_EscapingAndMultilineCompaction(t *testing.T) {
 	}
 
 	// Invalid JSON containing literal newlines stays single-line NDJSON (no extra action injected).
-	malformed := appendEsActionJSON(nil, []byte("k"), document.Index, "idx", nil, []byte("{bad\n{\"delete\":{}}"), nil)
+	malformedAct := document.ESActionDocument{
+		ID:        []byte("k"),
+		Type:      document.Index,
+		IndexName: "idx",
+		Source:    []byte("{bad\n{\"delete\":{}}"),
+	}
+	malformed := appendActionJSON(nil, &malformedAct, nil)
 	if bytes.Count(malformed, []byte("\n")) != 2 {
 		t.Fatalf("expected malformed body to stay on 1 NDJSON line, got:\n%s", malformed)
 	}
 
 	// Unknown action type panics explicitly instead of emitting truncated JSON.
+	bogus := document.ESActionDocument{ID: []byte("k"), Type: document.EsAction("Bogus"), IndexName: "idx"}
 	assertBulkPanics(t, func() {
-		_ = appendEsActionJSON(nil, []byte("k"), document.EsAction("Bogus"), "idx", nil, nil, nil)
+		_ = appendActionJSON(nil, &bogus, nil)
 	})
 }
 
@@ -97,10 +103,20 @@ func TestParseBulkItemErrors_StrictValidation(t *testing.T) {
 		t.Fatalf("expected only position 1 status 429 error, got items=%+v err=%v", items, err)
 	}
 
-	// Empty-string JSON key "" and duplicate "error": null must not hide an item error.
+	// An unknown sibling field next to a known operation is tolerated; duplicate "error": null
+	// after an error object must not hide the item error (even when status is 201).
 	items, err = parseBulkItemErrorsBytesWithCount([]byte(`{"errors":true,"items":[{"":{},"index":{"_id":"1","status":500,"error":{"type":"x"},"error":null}}]}`), 1)
 	if err != nil || len(items) != 1 || items[0].status != 500 {
-		t.Fatalf("expected item error detected past empty key and duplicate null error, got items=%+v err=%v", items, err)
+		t.Fatalf("expected item error detected with duplicate null error, got items=%+v err=%v", items, err)
+	}
+	items, err = parseBulkItemErrorsBytesWithCount([]byte(`{"errors":true,"items":[{"index":{"_id":"1","status":201,"error":{"type":"x"},"error":null}}]}`), 1)
+	if err != nil || len(items) != 1 || items[0].status != 201 || items[0].errType != "" {
+		t.Fatalf("expected status 201 with non-null error before null to stay failed, got items=%+v err=%v", items, err)
+	}
+
+	// Item without a known bulk operation is rejected as malformed.
+	if _, err := parseBulkItemErrorsBytesWithCount([]byte(`{"errors":true,"items":[{"":{"_id":"1","status":500,"error":{"type":"x"}}}]}`), 1); err == nil {
+		t.Fatal("expected malformed-response error for item without a known bulk operation")
 	}
 }
 
@@ -412,7 +428,7 @@ func TestBulk_CloseBoundsHungSyncFlushAndCommitPanicUnlocksAndPositionalErrors(t
 	}
 	a0 := document.NewIndexActionWithIndexName("idx", []byte("same"), []byte(`{"v":0}`), nil)
 	a1 := document.NewIndexActionWithIndexName("idx", []byte("same"), []byte(`{"v":1}`), nil)
-	bPos.finalizeProcess([]*document.ESActionDocument{&a0, &a1}, map[int]string{1: "bad doc 1"})
+	bPos.finalizeProcess([]*document.ESActionDocument{&a0, &a1}, map[int]string{1: "bad doc 1"}, nil)
 	if len(recPos.success) != 1 || len(recPos.errored) != 1 {
 		t.Fatalf("expected 1 success + 1 error for duplicate keys, got success=%d err=%d", len(recPos.success), len(recPos.errored))
 	}
@@ -439,7 +455,7 @@ func TestBulk_CloseBoundsHungSyncFlushAndCommitPanicUnlocksAndPositionalErrors(t
 	}
 	defer cRetry.Close()
 	item := &elasticsearch.BatchItem{Action: &a0, Bytes: []byte("{}\n{}\n")}
-	_ = bPos.requestFunc(0, []*elasticsearch.BatchItem{item}, cRetry, 3)()
+	_ = bPos.requestFunc(config.VersionConflictPolicyStrict, []*elasticsearch.BatchItem{item}, cRetry, 3)()
 	if eofCalls.Load() != 4 {
 		t.Fatalf("expected 4 total attempts (no quadratic retry), got %d", eofCalls.Load())
 	}
@@ -1096,5 +1112,112 @@ func TestBulk_HotKeyArenaCompactionAndRebalanceDropsPendingAcksAndBoundedIndexCa
 	items := []*elasticsearch.BatchItem{nil, {Action: nil, Bytes: []byte("x")}, {IsSkipped: true, Action: &document.ESActionDocument{}}}
 	if len(getActions(items)) != 0 || len(getBytes(items)) != 0 {
 		t.Fatal("expected nil/skipped items filtered out")
+	}
+}
+
+func TestRetainingHandler_SmallFlushDetachSizingAndAlternatingBatches(t *testing.T) {
+	st := &stubTransport{responder: func(_ int) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `{"errors":false}`), nil
+	}}
+
+	var mu sync.Mutex
+	var retained [][]*elasticsearch.BatchItem
+	handler := &recordingSinkHandler{
+		onBefore: func(ctx *elasticsearch.SinkResponseHandlerBulkContext) {
+			mu.Lock()
+			retained = append(retained, ctx.BatchItems)
+			mu.Unlock()
+		},
+	}
+
+	cfg := &config.Config{
+		Elasticsearch: config.Elasticsearch{
+			BatchSizeLimit:         1000,
+			BatchByteSizeLimit:     "10mb",
+			BatchTickerDuration:    time.Hour,
+			ConcurrentRequest:      1,
+			CollectionIndexMapping: map[string]string{"_default": "idx"},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	b, err := NewBulk(cfg, func() {}, map[string]*client.Client{"": esClientWithTransport(t, st)}, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// 500 sequential 1-item hot-key ordered flushes with BatchSizeLimit=1000.
+	// Without cap=n detach sizing, 500 resets would allocate ~100 MB of 1000-cap backing arrays.
+	hotBatch := make([]document.ESActionDocument, 500)
+	for i := range hotBatch {
+		hotBatch[i] = document.NewIndexActionWithIndexName("idx", []byte("hot-key"), []byte(fmt.Sprintf(`{"seq":%d}`, i)), nil).
+			WithExternalVersion(int64(i + 1))
+	}
+
+	b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+		return time.Now(), "_default", hotBatch
+	}, func() {}, nil)
+
+	// Verify all three sync detached backing arrays shrank via detachedSliceCap
+	// (including 144-byte ESActionDocument backing slice b.batchActions).
+	b.flushLock.Lock()
+	syncBatchCap, syncItemsCap, syncActionsCap := cap(b.batch), cap(b.batchItems), cap(b.batchActions)
+	b.flushLock.Unlock()
+	if syncBatchCap > 4 || syncItemsCap > 4 || syncActionsCap > 4 {
+		t.Fatalf("sync detached reset failed to shrink all backing arrays: batch=%d batchItems=%d batchActions=%d",
+			syncBatchCap, syncItemsCap, syncActionsCap)
+	}
+
+	// Verify pipelined batchSlot.reset(1000, true) applies the same cap shrink across all three slices.
+	slot := newBatchSlot(1000)
+	b.appendActionsToSlot(slot, time.Now(), hotBatch[:1], "_default")
+	slot.reset(1000, true)
+	if cap(slot.batch) > 4 || cap(slot.batchItems) > 4 || cap(slot.actions) > 4 {
+		t.Fatalf("slot detached reset failed to shrink all backing arrays: batch=%d batchItems=%d actions=%d",
+			cap(slot.batch), cap(slot.batchItems), cap(slot.actions))
+	}
+
+	mu.Lock()
+	gotRetained := append([][]*elasticsearch.BatchItem(nil), retained...)
+	mu.Unlock()
+	if len(gotRetained) != 500 {
+		t.Fatalf("expected 500 retained 1-item batches, got %d", len(gotRetained))
+	}
+	for i, batch := range gotRetained {
+		if len(batch) != 1 {
+			t.Fatalf("batch %d len=%d, want 1", i, len(batch))
+		}
+		// Batch 0 uses NewBulk's initial preallocation (cap=batchSizeLimit); every
+		// subsequent 1-item detached reset shrinks capacity via detachedSliceCap.
+		if i > 0 && cap(batch) > 4 {
+			t.Fatalf("batch %d retained slice cap=%d, want detached small cap (<= 4)", i, cap(batch))
+		}
+		v, ok := batch[0].Action.ExternalVersion()
+		if !ok || v != int64(i+1) {
+			t.Fatalf("retained batch %d corrupted: ExternalVersion=(%d,%v), want %d", i, v, ok, i+1)
+		}
+	}
+
+	// Alternating 1-item and 1000-item batches verify slice regrowth and pointer fixups remain valid.
+	fullBatch := make([]document.ESActionDocument, 1000)
+	for i := range fullBatch {
+		fullBatch[i] = document.NewIndexActionWithIndexName("idx", []byte(fmt.Sprintf("k-%d", i)), []byte(`{"ok":true}`), nil)
+	}
+	for round := range 3 {
+		single := document.NewIndexActionWithIndexName("idx", []byte(fmt.Sprintf("single-%d", round)), []byte(`{"s":1}`), nil)
+		b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+			return time.Now(), "_default", []document.ESActionDocument{single}
+		}, func() {}, nil)
+		b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+			return time.Now(), "_default", fullBatch
+		}, func() {}, nil)
+	}
+
+	mu.Lock()
+	lastFull := retained[len(retained)-1]
+	mu.Unlock()
+	if len(lastFull) != 1000 || string(lastFull[0].Action.ID) != "k-0" || string(lastFull[999].Action.ID) != "k-999" {
+		t.Fatalf("unexpected retained 1000-item batch after alternating sizes: len=%d", len(lastFull))
 	}
 }

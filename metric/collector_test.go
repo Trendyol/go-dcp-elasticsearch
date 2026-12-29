@@ -67,9 +67,26 @@ func TestCollector_PedanticRegistryDescribesAllMetricsIncludingLateActionCounter
 	defer b.Close()
 
 	collector := NewMetricCollector(b)
+	descCh := make(chan *prometheus.Desc, 16)
+	collector.Describe(descCh)
+	if len(descCh) != 12 {
+		t.Fatalf("expected 12 registered metric descriptors, got %d", len(descCh))
+	}
+
 	registry := prometheus.NewPedanticRegistry()
 	// Register BEFORE any action counters exist in the maps (previously failed with DescribeByCollect).
 	registry.MustRegister(collector)
+
+	// Before first conflict, cbgo_elasticsearch_connector_action_conflict_ignored_total emits zero series.
+	preFamilies, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("pre-conflict Gather failed: %v", err)
+	}
+	for _, f := range preFamilies {
+		if f.GetName() == "cbgo_elasticsearch_connector_action_conflict_ignored_total" {
+			t.Fatalf("expected 0 series before first conflict, got %+v", f.GetMetric())
+		}
+	}
 
 	b.LockMetrics()
 	m := b.GetMetric()
@@ -81,6 +98,8 @@ func TestCollector_PedanticRegistryDescribesAllMetricsIncludingLateActionCounter
 	m.IndexingErrorActionCounter["orders"] = 2
 	m.DeletionSuccessActionCounter["orders"] = 3
 	m.DeletionErrorActionCounter["orders"] = 1
+	m.IndexingConflictActionCounter["orders"] = 4
+	m.DeletionConflictActionCounter["orders"] = 1
 	b.UnlockMetrics()
 
 	families, err := registry.Gather()
@@ -100,6 +119,7 @@ func TestCollector_PedanticRegistryDescribesAllMetricsIncludingLateActionCounter
 		"cbgo_elasticsearch_connector_bulk_in_flight_current":                  "GAUGE",
 		"cbgo_elasticsearch_connector_action_total_current":                    "COUNTER",
 		"cbgo_elasticsearch_connector_action_skipped_total":                    "COUNTER",
+		"cbgo_elasticsearch_connector_action_conflict_ignored_total":           "COUNTER",
 	}
 
 	gotIdx := make(map[string]int, len(families))
@@ -122,6 +142,9 @@ func TestCollector_PedanticRegistryDescribesAllMetricsIncludingLateActionCounter
 
 	if n := len(families[gotIdx["cbgo_elasticsearch_connector_action_total_current"]].GetMetric()); n != 4 {
 		t.Fatalf("expected 4 action counter series, got %d", n)
+	}
+	if n := len(families[gotIdx["cbgo_elasticsearch_connector_action_conflict_ignored_total"]].GetMetric()); n != 2 {
+		t.Fatalf("expected 2 conflict_ignored_total series, got %d", n)
 	}
 	if n := len(families[gotIdx["cbgo_elasticsearch_connector_bulk_request_total"]].GetMetric()); n != 4 {
 		t.Fatalf("expected 4 bulk_request_total series (2 clusters x 2 results), got %d", n)
