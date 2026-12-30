@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,81 @@ const (
 )
 
 var errShutdownCanceled = fmt.Errorf("bulk request canceled during shutdown: %w", context.Canceled)
+
+const (
+	versionConflictExceptionType = "version_conflict_engine_exception"
+	bulkOpIndex                  = "index"
+	bulkOpCreate                 = "create"
+	bulkOpUpdate                 = "update"
+	bulkOpDelete                 = "delete"
+)
+
+func normalizeConflictPolicy(policy *config.VersionConflictPolicy) config.VersionConflictPolicy {
+	if policy != nil && *policy == config.VersionConflictPolicyIgnoreExternal {
+		return config.VersionConflictPolicyIgnoreExternal
+	}
+	return config.VersionConflictPolicyStrict
+}
+
+func (b *Bulk) conflictPolicyForCluster(
+	clusterKey string,
+	settings config.Elasticsearch,
+) config.VersionConflictPolicy {
+	if settings.VersionConflictPolicy != nil {
+		return normalizeConflictPolicy(settings.VersionConflictPolicy)
+	}
+	// Direct NewBulk callers may skip config.ApplyDefaults; inherit the root policy.
+	if clusterKey != "" && b != nil && b.config != nil {
+		return normalizeConflictPolicy(b.config.Elasticsearch.VersionConflictPolicy)
+	}
+	return config.VersionConflictPolicyStrict
+}
+
+func expectedResponseOperation(actionType document.EsAction) string {
+	switch actionType {
+	case document.Index:
+		return bulkOpIndex
+	case document.Delete:
+		return bulkOpDelete
+	case document.DocUpdate, document.ScriptUpdate:
+		return bulkOpUpdate
+	default:
+		return ""
+	}
+}
+
+func isBulkResponseOperation(op string) bool {
+	switch op {
+	case bulkOpIndex, bulkOpCreate, bulkOpUpdate, bulkOpDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldIgnoreVersionConflict(
+	action *document.ESActionDocument,
+	ie bulkItemError,
+	clusterPolicy config.VersionConflictPolicy,
+) bool {
+	if action == nil || ie.op != expectedResponseOperation(action.Type) ||
+		ie.status != http.StatusConflict || ie.errType != versionConflictExceptionType {
+		return false
+	}
+	if _, ok := action.ExternalVersion(); !ok {
+		return false
+	}
+	switch action.ConflictPolicy() {
+	case document.ConflictPolicyIgnore:
+		return true
+	case document.ConflictPolicyStrict:
+		return false
+	case document.ConflictPolicyInherit:
+		return clusterPolicy == config.VersionConflictPolicyIgnoreExternal
+	default:
+		return false
+	}
+}
 
 type Bulk struct {
 	latestEventTime         time.Time
@@ -98,14 +174,16 @@ type Bulk struct {
 }
 
 type Metric struct {
-	IndexingSuccessActionCounter map[string]int64
-	IndexingErrorActionCounter   map[string]int64
-	DeletionSuccessActionCounter map[string]int64
-	DeletionErrorActionCounter   map[string]int64
-	ProcessLatencyMs             int64
-	BulkRequestProcessLatencyMs  int64
-	BulkRequestSize              int64
-	BulkRequestByteSize          int64
+	IndexingSuccessActionCounter  map[string]int64
+	IndexingErrorActionCounter    map[string]int64
+	DeletionSuccessActionCounter  map[string]int64
+	DeletionErrorActionCounter    map[string]int64
+	IndexingConflictActionCounter map[string]int64
+	DeletionConflictActionCounter map[string]int64
+	ProcessLatencyMs              int64
+	BulkRequestProcessLatencyMs   int64
+	BulkRequestSize               int64
+	BulkRequestByteSize           int64
 }
 
 func NewBulk(
@@ -158,10 +236,12 @@ func NewBulk(
 		esClients:            normalizedClients,
 		clusterReqCounters:   clusterReqCounters,
 		metric: &Metric{
-			IndexingSuccessActionCounter: make(map[string]int64),
-			IndexingErrorActionCounter:   make(map[string]int64),
-			DeletionSuccessActionCounter: make(map[string]int64),
-			DeletionErrorActionCounter:   make(map[string]int64),
+			IndexingSuccessActionCounter:  make(map[string]int64),
+			IndexingErrorActionCounter:    make(map[string]int64),
+			DeletionSuccessActionCounter:  make(map[string]int64),
+			DeletionErrorActionCounter:    make(map[string]int64),
+			IndexingConflictActionCounter: make(map[string]int64),
+			DeletionConflictActionCounter: make(map[string]int64),
 		},
 		config:              cfg,
 		typeName:            helper.Byte(cfg.Elasticsearch.TypeName),
@@ -630,10 +710,7 @@ func (b *Bulk) appendActionsLocked(
 	var scratch []byte
 	for i := range actions {
 		action := b.prepareActionLocked(actions[i], eventTime, collectionName)
-		scratch = appendEsActionJSON(
-			scratch[:0],
-			action.ID, action.Type, action.IndexName, action.Routing, action.Source, b.typeName,
-		)
+		scratch = appendActionJSON(scratch[:0], &action, b.typeName)
 		b.appendSingleActionLocked(action, scratch)
 	}
 }
@@ -686,17 +763,10 @@ func (b *Bulk) addActionsUnderLock(
 	var scratch []byte
 	for i := range actions {
 		action := b.prepareActionLocked(actions[i], eventTime, collectionName)
-		scratch = appendEsActionJSON(
-			scratch[:0],
-			action.ID, action.Type, action.IndexName, action.Routing, action.Source, b.typeName,
-		)
+		scratch = appendActionJSON(scratch[:0], &action, b.typeName)
 		b.keyBuf = appendActionKey(b.keyBuf[:0], action)
-		prevIdx, isUpdate := b.batchKeys[string(b.keyBuf)]
-		prevLen := 0
-		if isUpdate {
-			prevLen = len(b.batch[prevIdx].Bytes)
-		}
-		if b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
+		mustFlush, isUpdate, prevLen := checkExistingBatchKey(b.batchKeys, b.batch, b.keyBuf, &action)
+		if mustFlush || b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
 			if !b.flushLocked() || b.isSyncHalted() {
 				return false, false
 			}
@@ -773,10 +843,7 @@ func (b *Bulk) appendActionsToSlot(
 	var scratch []byte
 	for i := range actions {
 		action := b.prepareActionLocked(actions[i], eventTime, collectionName)
-		scratch = appendEsActionJSON(
-			scratch[:0],
-			action.ID, action.Type, action.IndexName, action.Routing, action.Source, b.typeName,
-		)
+		scratch = appendActionJSON(scratch[:0], &action, b.typeName)
 		b.appendSingleActionToSlot(slot, action, scratch)
 	}
 }
@@ -941,6 +1008,39 @@ func (b *Bulk) processBatchPipelined(
 	}
 }
 
+// requiresOrderedFlush reports whether an action must not be coalesced with
+// another action for the same key in the same batch. Both valid external
+// versions and invalid concurrency combinations (including standalone
+// ConflictPolicyIgnore) return true so in-batch deduplication never drops a
+// versioned write or a reportable validation failure.
+func requiresOrderedFlush(a *document.ESActionDocument) bool {
+	if a == nil {
+		return false
+	}
+	_, ok := a.ExternalVersion()
+	return ok || a.ValidateConcurrency() != nil
+}
+
+// checkExistingBatchKey reports whether the incoming action may overwrite an
+// existing same-key entry in the batch. External-versioned actions (and invalid
+// external-version attempts) must be flushed in order instead of coalesced.
+func checkExistingBatchKey(
+	keys map[string]int,
+	batch []*dcpElasticsearch.BatchItem,
+	keyBuf []byte,
+	incoming *document.ESActionDocument,
+) (mustFlush, isUpdate bool, prevLen int) {
+	prevIdx, exists := keys[string(keyBuf)]
+	if !exists {
+		return false, false, 0
+	}
+	prevAction := batch[prevIdx].Action
+	if requiresOrderedFlush(incoming) || requiresOrderedFlush(prevAction) {
+		return true, false, 0
+	}
+	return false, true, len(batch[prevIdx].Bytes)
+}
+
 func (b *Bulk) wouldExceedLimit(curSize, curBytes, addBytes int, isUpdate bool, prevBytes int) bool {
 	if curSize == 0 {
 		return false
@@ -983,18 +1083,11 @@ func (b *Bulk) enqueueSlotActions(
 	}
 	for i := range actions {
 		action := b.prepareActionLocked(actions[i], eventTime, collectionName)
-		scratch = appendEsActionJSON(
-			scratch[:0],
-			action.ID, action.Type, action.IndexName, action.Routing, action.Source, b.typeName,
-		)
+		scratch = appendActionJSON(scratch[:0], &action, b.typeName)
 		slot := *slotPtr
 		slot.keyBuf = appendActionKey(slot.keyBuf[:0], action)
-		prevIdx, isUpdate := slot.batchKeys[string(slot.keyBuf)]
-		prevLen := 0
-		if isUpdate {
-			prevLen = len(slot.batch[prevIdx].Bytes)
-		}
-		if b.wouldExceedLimit(slot.batchSize, slot.batchBytes, len(scratch), isUpdate, prevLen) {
+		mustFlush, isUpdate, prevLen := checkExistingBatchKey(slot.batchKeys, slot.batch, slot.keyBuf, &action)
+		if mustFlush || b.wouldExceedLimit(slot.batchSize, slot.batchBytes, len(scratch), isUpdate, prevLen) {
 			if !submitCurrent() {
 				return scratch, false
 			}
@@ -1037,17 +1130,10 @@ func (b *Bulk) enqueueBatchActions(eventTime time.Time, collectionName string, a
 	var scratch []byte
 	for i := range actions {
 		action := b.prepareActionLocked(actions[i], eventTime, collectionName)
-		scratch = appendEsActionJSON(
-			scratch[:0],
-			action.ID, action.Type, action.IndexName, action.Routing, action.Source, b.typeName,
-		)
+		scratch = appendActionJSON(scratch[:0], &action, b.typeName)
 		b.keyBuf = appendActionKey(b.keyBuf[:0], action)
-		prevIdx, isUpdate := b.batchKeys[string(b.keyBuf)]
-		prevLen := 0
-		if isUpdate {
-			prevLen = len(b.batch[prevIdx].Bytes)
-		}
-		if b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
+		mustFlush, isUpdate, prevLen := checkExistingBatchKey(b.batchKeys, b.batch, b.keyBuf, &action)
+		if mustFlush || b.wouldExceedLimit(b.batchSize, b.batchByteSize, len(scratch), isUpdate, prevLen) {
 			if !b.flushLocked() || b.isSyncHalted() {
 				return false
 			}
@@ -1068,23 +1154,24 @@ func (b *Bulk) enqueueBatchActions(eventTime time.Time, collectionName string, a
 func (b *Bulk) resetBatchLocked() {
 	maxCap := maxRetainedSliceCap(b.batchSizeLimit)
 	detach := b.sinkResponseHandler != nil
+	nextCap := detachedSliceCap(b.batchSizeLimit, len(b.batchActions), detach)
 	// Detach batch, batchItems, batchActions, and ndjsonArena when a SinkResponseHandler
 	// is installed so slices, *BatchItem pointers, actions, and Bytes retained by
 	// OnBeforeBulk/OnAfterBulk remain valid and race-free after batch reset.
 	if detach || cap(b.batch) > maxCap {
-		b.batch = make([]*dcpElasticsearch.BatchItem, 0, max(b.batchSizeLimit, 0))
+		b.batch = make([]*dcpElasticsearch.BatchItem, 0, nextCap)
 	} else {
 		clear(b.batch)
 		b.batch = b.batch[:0]
 	}
 	if detach || cap(b.batchItems) > maxCap {
-		b.batchItems = make([]dcpElasticsearch.BatchItem, 0, max(b.batchSizeLimit, 0))
+		b.batchItems = make([]dcpElasticsearch.BatchItem, 0, nextCap)
 	} else {
 		clear(b.batchItems)
 		b.batchItems = b.batchItems[:0]
 	}
 	if detach || cap(b.batchActions) > maxCap {
-		b.batchActions = make([]document.ESActionDocument, 0, max(b.batchSizeLimit, 0))
+		b.batchActions = make([]document.ESActionDocument, 0, nextCap)
 	} else {
 		clear(b.batchActions)
 		b.batchActions = b.batchActions[:0]
@@ -1138,17 +1225,20 @@ func (b *Bulk) commitAfterAck(commitFn func()) {
 }
 
 var (
-	indexPrefix      = helper.Byte(`{"index":{"_index":"`)
-	deletePrefix     = helper.Byte(`{"delete":{"_index":"`)
-	updatePrefix     = helper.Byte(`{"update":{"_index":"`)
-	scriptPrefix     = helper.Byte(`{"script":`)
-	idPrefix         = helper.Byte(`","_id":"`)
-	typePrefix       = helper.Byte(`","_type":"`)
-	routingPrefix    = helper.Byte(`","routing":"`)
-	postFix          = helper.Byte(`"}}`)
-	scriptPostfix    = helper.Byte(`,"scripted_upsert":true,"upsert":{}}`)
-	updateDocPrefix  = helper.Byte(`{"doc":`)
-	updateDocPostfix = helper.Byte(`, "doc_as_upsert":true}`)
+	indexPrefix                  = helper.Byte(`{"index":{"_index":"`)
+	deletePrefix                 = helper.Byte(`{"delete":{"_index":"`)
+	updatePrefix                 = helper.Byte(`{"update":{"_index":"`)
+	scriptPrefix                 = helper.Byte(`{"script":`)
+	idPrefix                     = helper.Byte(`","_id":"`)
+	typePrefix                   = helper.Byte(`","_type":"`)
+	routingPrefix                = helper.Byte(`","routing":"`)
+	versionPrefix                = helper.Byte(`","version":`)
+	versionTypeExternalSuffix    = helper.Byte(`,"version_type":"external"}}`)
+	versionTypeExternalGTESuffix = helper.Byte(`,"version_type":"external_gte"}}`)
+	postFix                      = helper.Byte(`"}}`)
+	scriptPostfix                = helper.Byte(`,"scripted_upsert":true,"upsert":{}}`)
+	updateDocPrefix              = helper.Byte(`{"doc":`)
+	updateDocPostfix             = helper.Byte(`, "doc_as_upsert":true}`)
 )
 
 func appendCompactSource(dst, source []byte) []byte {
@@ -1172,16 +1262,13 @@ func appendCompactSource(dst, source []byte) []byte {
 	return dst
 }
 
-func appendEsActionJSON(
-	meta []byte,
-	docID []byte,
-	action document.EsAction,
-	indexName string,
-	routing *string,
-	source []byte,
-	typeName []byte,
-) []byte {
-	switch action {
+func appendActionJSON(meta []byte, action *document.ESActionDocument, typeName []byte) []byte {
+	if err := action.ValidateConcurrency(); err != nil {
+		// Invalid external-version attempts are isolated at send time; never encode
+		// them as an unconditional index/delete request in the meantime.
+		return meta[:0]
+	}
+	switch action.Type {
 	case document.Index:
 		meta = append(meta, indexPrefix...)
 	case document.DocUpdate, document.ScriptUpdate:
@@ -1189,37 +1276,47 @@ func appendEsActionJSON(
 	case document.Delete:
 		meta = append(meta, deletePrefix...)
 	default:
-		err := fmt.Errorf("bulk: unsupported elasticsearch action %q", action)
+		err := fmt.Errorf("bulk: unsupported elasticsearch action %q", action.Type)
 		logger.Log.Error("error while serializing elasticsearch action", "error", err)
 		panic(err)
 	}
 
-	meta = helper.AppendEscapedJSONString(meta, helper.Byte(indexName))
+	meta = helper.AppendEscapedJSONString(meta, helper.Byte(action.IndexName))
 	meta = append(meta, idPrefix...)
-	meta = helper.AppendEscapedJSONString(meta, docID)
-	if routing != nil {
+	meta = helper.AppendEscapedJSONString(meta, action.ID)
+	if action.Routing != nil {
 		meta = append(meta, routingPrefix...)
-		meta = helper.AppendEscapedJSONString(meta, helper.Byte(*routing))
+		meta = helper.AppendEscapedJSONString(meta, helper.Byte(*action.Routing))
 	}
 	if len(typeName) > 0 {
 		meta = append(meta, typePrefix...)
 		meta = helper.AppendEscapedJSONString(meta, typeName)
 	}
-	meta = append(meta, postFix...)
+	if version, ok := action.ExternalVersion(); ok {
+		meta = append(meta, versionPrefix...)
+		meta = strconv.AppendInt(meta, version, 10)
+		suffix := versionTypeExternalSuffix
+		if action.IsExternalGTE() {
+			suffix = versionTypeExternalGTESuffix
+		}
+		meta = append(meta, suffix...)
+	} else {
+		meta = append(meta, postFix...)
+	}
 
-	switch action {
+	switch action.Type {
 	case document.Index:
 		meta = append(meta, '\n')
-		meta = appendCompactSource(meta, source)
+		meta = appendCompactSource(meta, action.Source)
 	case document.DocUpdate:
 		meta = append(meta, '\n')
 		meta = append(meta, updateDocPrefix...)
-		meta = appendCompactSource(meta, source)
+		meta = appendCompactSource(meta, action.Source)
 		meta = append(meta, updateDocPostfix...)
 	case document.ScriptUpdate:
 		meta = append(meta, '\n')
 		meta = append(meta, scriptPrefix...)
-		meta = appendCompactSource(meta, source)
+		meta = appendCompactSource(meta, action.Source)
 		meta = append(meta, scriptPostfix...)
 	case document.Delete:
 		// Delete action doesn't need a body
@@ -1414,23 +1511,30 @@ func isValidUpdateJSONObject(src []byte) bool {
 	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
 }
 
-// partitionValidUpdateActions separates syntactically invalid DocUpdate/ScriptUpdate
-// payloads before sending POST /_bulk so Elasticsearch's coordinator-level _update
-// JSON parser cannot reject an entire healthy batch with HTTP 400 because of one bad item.
+// partitionValidActions separates locally invalid actions before sending POST /_bulk:
+// syntactically invalid DocUpdate/ScriptUpdate payloads (so Elasticsearch's coordinator-level
+// _update JSON parser cannot reject an entire healthy batch) and invalid concurrency metadata
+// (so an invalid external-version attempt never degrades into an unconditional write).
 // Returns the original slices with zero allocations on the common all-valid path.
-func partitionValidUpdateActions(
+func partitionValidActions(
 	allActions []*document.ESActionDocument,
 	allBytes [][]byte,
 ) (validIdx []int, sendActions []*document.ESActionDocument, sendBytes [][]byte, localErrors map[int]string) {
 	for i, action := range allActions {
-		if action == nil || (action.Type != document.DocUpdate && action.Type != document.ScriptUpdate) {
+		if action == nil {
 			continue
 		}
-		if !isValidUpdateJSONObject(action.Source) {
+		var msg string
+		if err := action.ValidateConcurrency(); err != nil {
+			msg = err.Error() + "\n"
+		} else if (action.Type == document.DocUpdate || action.Type == document.ScriptUpdate) && !isValidUpdateJSONObject(action.Source) {
+			msg = fmt.Sprintf("invalid JSON object payload for %s action\n", action.Type)
+		}
+		if msg != "" {
 			if localErrors == nil {
 				localErrors = make(map[int]string)
 			}
-			localErrors[i] = fmt.Sprintf("invalid JSON object payload for %s action\n", action.Type)
+			localErrors[i] = msg
 		}
 	}
 	if len(localErrors) == 0 {
@@ -1467,7 +1571,7 @@ func mergeRemappedErrors(localErrors, remoteErrors map[int]string, validIdx []in
 }
 
 func (b *Bulk) requestFunc(
-	_ int,
+	clusterPolicy config.VersionConflictPolicy,
 	batchItems []*dcpElasticsearch.BatchItem,
 	esClient *client.Client,
 	maxRetries int,
@@ -1478,9 +1582,9 @@ func (b *Bulk) requestFunc(
 			return nil
 		}
 		batchItemBytes := getBytes(batchItems)
-		validIdx, sendActions, sendBytes, localErrors := partitionValidUpdateActions(actionsOfBatchItems, batchItemBytes)
+		validIdx, sendActions, sendBytes, localErrors := partitionValidActions(actionsOfBatchItems, batchItemBytes)
 		if len(sendActions) == 0 {
-			b.finalizeProcess(actionsOfBatchItems, localErrors)
+			b.finalizeProcess(actionsOfBatchItems, localErrors, nil)
 			return formatAggregatedErrors(
 				"bulk request has error. Errors will be listed below:\n",
 				actionsOfBatchItems,
@@ -1514,16 +1618,16 @@ func (b *Bulk) requestFunc(
 				}
 
 				merged := mergeRemappedErrors(localErrors, fillErrorDataWithBulkRequestError(sendActions, err), validIdx)
-				b.finalizeProcess(actionsOfBatchItems, merged)
+				b.finalizeProcess(actionsOfBatchItems, merged, nil)
 				return err
 			}
 
-			errorData, err := hasResponseError(r, sendActions)
+			errorData, conflicts, err := hasResponseError(r, sendActions, clusterPolicy)
 			if err != nil && len(errorData) == 0 {
 				errorData = fillErrorDataWithBulkRequestError(sendActions, err)
 			}
 			merged := mergeRemappedErrors(localErrors, errorData, validIdx)
-			b.finalizeProcess(actionsOfBatchItems, merged)
+			b.finalizeProcess(actionsOfBatchItems, merged, remapConflicts(conflicts, validIdx))
 			if len(merged) > 0 {
 				if err != nil && len(localErrors) == 0 {
 					return err
@@ -1541,15 +1645,36 @@ func (b *Bulk) requestFunc(
 	}
 }
 
+func remapConflicts(
+	conflicts map[int]dcpElasticsearch.VersionConflictError,
+	validIdx []int,
+) map[int]dcpElasticsearch.VersionConflictError {
+	if len(conflicts) == 0 || validIdx == nil {
+		return conflicts
+	}
+	remapped := make(map[int]dcpElasticsearch.VersionConflictError, len(conflicts))
+	for pos, conflict := range conflicts {
+		origPos := pos
+		if pos >= 0 && pos < len(validIdx) {
+			origPos = validIdx[pos]
+		}
+		remapped[origPos] = conflict
+	}
+	return remapped
+}
+
 // bulkItemError describes a single failed item inside an HTTP 200 bulk
 // response: its position in the submitted body, its per-item HTTP status,
 // optional fallback id/index, and the raw item JSON used as the error message.
 type bulkItemError struct {
-	msg      string
-	id       string
-	index    string
-	position int
-	status   int
+	msg       string
+	errType   string
+	errReason string
+	op        string
+	id        string
+	index     string
+	position  int
+	status    int
 }
 
 func truncateUTF8Prefix(s string, maxBytes int) string {
@@ -1613,7 +1738,7 @@ func formatAggregatedErrors(header string, allActions []*document.ESActionDocume
 // per item. On shutdown cancellation, finalization is skipped and context.Canceled
 // is returned so unwritten batches remain unacknowledged.
 func (b *Bulk) requestFuncWithRetry(
-	_ int,
+	clusterPolicy config.VersionConflictPolicy,
 	batchItems []*dcpElasticsearch.BatchItem,
 	esClient *client.Client,
 	retry *config.Retry,
@@ -1625,12 +1750,12 @@ func (b *Bulk) requestFuncWithRetry(
 		}
 		allBytes := getBytes(batchItems)
 
-		finalErrorData, canceled := b.retryBulk(allActions, allBytes, esClient, retry)
+		finalErrorData, conflicts, canceled := b.retryBulk(allActions, allBytes, esClient, retry, clusterPolicy)
 		if canceled {
 			return errShutdownCanceled
 		}
 
-		b.finalizeProcess(allActions, finalErrorData)
+		b.finalizeProcess(allActions, finalErrorData, conflicts)
 
 		if len(finalErrorData) > 0 {
 			return formatAggregatedErrors(
@@ -1651,12 +1776,14 @@ func (b *Bulk) retryBulk(
 	allBytes [][]byte,
 	esClient *client.Client,
 	retry *config.Retry,
-) (map[int]string, bool) {
-	validIdx, _, _, localErrors := partitionValidUpdateActions(allActions, allBytes)
+	clusterPolicy config.VersionConflictPolicy,
+) (map[int]string, map[int]dcpElasticsearch.VersionConflictError, bool) {
+	validIdx, _, _, localErrors := partitionValidActions(allActions, allBytes)
 	finalErrorData := localErrors
 	if finalErrorData == nil {
 		finalErrorData = make(map[int]string)
 	}
+	conflicts := make(map[int]dcpElasticsearch.VersionConflictError)
 
 	// pending holds indexes into allActions/allBytes still to be tried.
 	var pending []int
@@ -1672,18 +1799,20 @@ func (b *Bulk) retryBulk(
 
 	for attempt := 0; len(pending) > 0; attempt++ {
 		var canceled bool
-		pending, canceled = b.attemptBulk(attempt, pending, allActions, allBytes, reqBytes[:0], esClient, retry, finalErrorData)
+		pending, canceled = b.attemptBulk(
+			attempt, pending, allActions, allBytes, reqBytes[:0], esClient, retry, finalErrorData, conflicts, clusterPolicy,
+		)
 		if canceled {
-			return nil, true
+			return nil, nil, true
 		}
 		if len(pending) > 0 {
 			if !b.sleepRetry(backoffDuration(attempt+1, retry.InitialInterval, retry.MaxInterval)) {
-				return nil, true
+				return nil, nil, true
 			}
 		}
 	}
 
-	return finalErrorData, false
+	return finalErrorData, conflicts, false
 }
 
 // attemptBulk submits the pending items once and classifies the outcome. It
@@ -1700,6 +1829,8 @@ func (b *Bulk) attemptBulk(
 	esClient *client.Client,
 	retry *config.Retry,
 	finalErrorData map[int]string,
+	conflicts map[int]dcpElasticsearch.VersionConflictError,
+	clusterPolicy config.VersionConflictPolicy,
 ) ([]int, bool) {
 	if len(pending) == len(allBytes) {
 		reqBytes = allBytes
@@ -1782,11 +1913,13 @@ func (b *Bulk) attemptBulk(
 		return nil, false
 	}
 
-	return b.classifyItemErrors(attempt, pending, allActions, retry, itemErrors, finalErrorData)
+	return b.classifyItemErrors(attempt, pending, allActions, retry, itemErrors, finalErrorData, conflicts, clusterPolicy)
 }
 
-// classifyItemErrors splits per-item bulk failures into the retryable set
-// (returned as global indexes) and terminal ones (written to finalErrorData by position).
+// classifyItemErrors splits per-item bulk failures into ignored conflicts,
+// the retryable set (returned as global indexes), and terminal errors written
+// to finalErrorData by original position. Ignored conflicts are terminal before
+// any retryable-status check so they are never retried.
 func (b *Bulk) classifyItemErrors(
 	attempt int,
 	pending []int,
@@ -1794,6 +1927,8 @@ func (b *Bulk) classifyItemErrors(
 	retry *config.Retry,
 	itemErrors []bulkItemError,
 	finalErrorData map[int]string,
+	conflicts map[int]dcpElasticsearch.VersionConflictError,
+	clusterPolicy config.VersionConflictPolicy,
 ) ([]int, bool) {
 	var nextPending []int
 	for _, ie := range itemErrors {
@@ -1811,6 +1946,14 @@ func (b *Bulk) classifyItemErrors(
 			return nil, false
 		}
 		globalIdx := pending[ie.position]
+		if shouldIgnoreVersionConflict(allActions[globalIdx], ie, clusterPolicy) {
+			conflicts[globalIdx] = dcpElasticsearch.VersionConflictError{
+				Status: ie.status,
+				Type:   ie.errType,
+				Reason: ie.errReason,
+			}
+			continue
+		}
 		if attempt < retry.MaxRetries && isRetryableStatus(ie.status, retry.RetryOnStatus) {
 			if b.isClosed() {
 				return nil, true
@@ -1972,6 +2115,8 @@ func parseBulkItemErrorsBytesWithCount(data []byte, expectedCount int) ([]bulkIt
 	return validateBulkResponseSummary(sawErrors, hasErrors, sawItems, itemCount, expectedCount, result)
 }
 
+// countBulkItems trusts Elasticsearch's top-level errors=false summary and
+// checks array cardinality without classifying individual items on the success path.
 func countBulkItems(iter *jsoniter.Iterator) (int, error) {
 	if iter.WhatIsNext() != jsoniter.ArrayValue {
 		return 0, errors.New("invalid bulk response JSON: items must be an array")
@@ -2016,71 +2161,260 @@ func readBulkErrorItems(iter *jsoniter.Iterator) ([]bulkItemError, int, error) {
 	return result, count, nil
 }
 
+func parseBulkItemErrorObject(it *jsoniter.Iterator) (errType, errReason string, ambiguous bool) {
+	sawType := false
+	it.ReadObjectCB(func(errIt *jsoniter.Iterator, field string) bool {
+		switch field {
+		case "type":
+			if errIt.WhatIsNext() != jsoniter.StringValue {
+				ambiguous = true
+				errIt.Skip()
+				return errIt.Error == nil
+			}
+			v := errIt.ReadString()
+			if sawType {
+				ambiguous = true
+			} else {
+				sawType = true
+				errType = v
+			}
+		case "reason":
+			if errIt.WhatIsNext() == jsoniter.StringValue && errReason == "" {
+				errReason = errIt.ReadString()
+			} else {
+				errIt.Skip()
+			}
+		default:
+			errIt.Skip()
+		}
+		return errIt.Error == nil
+	})
+	if !sawType || ambiguous {
+		errType = ""
+	}
+	return errType, errReason, ambiguous
+}
+
+type bulkItemOperation struct {
+	status          int
+	id              string
+	index           string
+	errType         string
+	errReason       string
+	hasError        bool
+	sawStatus       bool
+	ambiguousStatus bool
+	ambiguousError  bool
+}
+
+func readBulkItemStatus(inner *jsoniter.Iterator, op *bulkItemOperation) {
+	if op.sawStatus {
+		op.ambiguousStatus = true
+	}
+	op.sawStatus = true
+	op.status = inner.ReadInt()
+}
+
+func readBulkItemError(inner *jsoniter.Iterator, op *bulkItemOperation, errorFieldCount int) {
+	next := inner.WhatIsNext()
+	if next != jsoniter.NilValue {
+		op.hasError = true
+	}
+	if errorFieldCount > 1 {
+		op.ambiguousError = true
+		inner.Skip()
+		return
+	}
+	switch next {
+	case jsoniter.NilValue:
+		inner.Skip()
+	case jsoniter.ObjectValue:
+		var ambiguous bool
+		op.errType, op.errReason, ambiguous = parseBulkItemErrorObject(inner)
+		if ambiguous {
+			op.ambiguousError = true
+		}
+	default:
+		op.ambiguousError = true
+		inner.Skip()
+	}
+}
+
+func isValidBulkItemStatus(status int) bool {
+	return (status >= http.StatusOK && status < http.StatusMultipleChoices) ||
+		(status >= http.StatusBadRequest && status <= 599)
+}
+
+func parseBulkItemOperation(outer *jsoniter.Iterator, idx int) (bulkItemOperation, error) {
+	var (
+		op              bulkItemOperation
+		errorFieldCount int
+		cbErr           error
+	)
+	outer.ReadObjectCB(func(inner *jsoniter.Iterator, k string) bool {
+		switch k {
+		case "status":
+			readBulkItemStatus(inner, &op)
+		case "_id":
+			op.id = inner.ReadString()
+		case "_index":
+			op.index = inner.ReadString()
+		case "error":
+			errorFieldCount++
+			readBulkItemError(inner, &op, errorFieldCount)
+		default:
+			inner.Skip()
+		}
+		if inner.Error != nil {
+			cbErr = fmt.Errorf("invalid bulk response item %d: %w", idx, inner.Error)
+			return false
+		}
+		return true
+	})
+	if cbErr != nil {
+		return bulkItemOperation{}, cbErr
+	}
+	if outer.Error != nil {
+		return bulkItemOperation{}, fmt.Errorf("invalid bulk response item %d: %w", idx, outer.Error)
+	}
+	if !op.sawStatus || !isValidBulkItemStatus(op.status) {
+		return bulkItemOperation{}, fmt.Errorf("invalid bulk response item %d: missing or invalid status", idx)
+	}
+	if op.ambiguousStatus {
+		// Keep the last status for retry classification, but clear the error type
+		// and force failure so duplicate status fields can never be ignored or
+		// reported as success.
+		op.hasError = true
+		op.errType = ""
+	}
+	if op.ambiguousError {
+		op.errType = ""
+	}
+	return op, nil
+}
+
+func isFailedBulkResponseItem(op string, status int, hasError bool) bool {
+	if hasError {
+		return true
+	}
+	return status >= http.StatusBadRequest && (op != bulkOpDelete || status != http.StatusNotFound)
+}
+
+func unknownSiblingHasFailure(it *jsoniter.Iterator) bool {
+	failed := false
+	it.ReadObjectCB(func(inner *jsoniter.Iterator, field string) bool {
+		switch field {
+		case "status":
+			// Any explicit "status" on an unknown sibling outside 2xx (including
+			// non-numeric, negative, 0, 1xx, 3xx, or >=400 values) marks the item
+			// failed so malformed sibling metadata cannot slip through as 2xx OK.
+			if inner.WhatIsNext() == jsoniter.NumberValue {
+				s := inner.ReadInt()
+				if s < http.StatusOK || s >= http.StatusMultipleChoices {
+					failed = true
+				}
+			} else {
+				failed = true
+				inner.Skip()
+			}
+		case "error":
+			if inner.WhatIsNext() != jsoniter.NilValue {
+				failed = true
+			}
+			inner.Skip()
+		default:
+			inner.Skip()
+		}
+		return inner.Error == nil
+	})
+	return failed
+}
+
 func inspectBulkItem(rawItem []byte, idx int) (bulkItemError, bool, error) {
 	sub := jsoniter.ConfigFastest.BorrowIterator(rawItem)
 	defer jsoniter.ConfigFastest.ReturnIterator(sub)
 
 	var (
-		found   bulkItemError
-		hasFail bool
-		cbErr   error
+		found                bulkItemError
+		parsedOp             bulkItemOperation
+		hasFail              bool
+		knownOpCount         int
+		knownOp              string
+		sawUnknownSibling    bool
+		unknownSiblingFailed bool
+		cbErr                error
 	)
 	sub.ReadObjectCB(func(outer *jsoniter.Iterator, op string) bool {
+		if isBulkResponseOperation(op) {
+			if outer.WhatIsNext() != jsoniter.ObjectValue {
+				cbErr = fmt.Errorf("invalid bulk response item %d: expected operation object", idx)
+				return false
+			}
+			knownOpCount++
+			if knownOpCount > 1 {
+				cbErr = fmt.Errorf("invalid bulk response item %d: multiple operations", idx)
+				return false
+			}
+			knownOp = op
+			parsed, err := parseBulkItemOperation(outer, idx)
+			if err != nil {
+				cbErr = err
+				return false
+			}
+			parsedOp = parsed
+			if isFailedBulkResponseItem(op, parsed.status, parsed.hasError) {
+				found = bulkItemError{
+					position:  idx,
+					status:    parsed.status,
+					errType:   parsed.errType,
+					errReason: parsed.errReason,
+					op:        op,
+					id:        parsed.id,
+					index:     parsed.index,
+					msg:       string(rawItem) + "\n",
+				}
+				hasFail = true
+			}
+			return true
+		}
+		sawUnknownSibling = true
 		if outer.WhatIsNext() != jsoniter.ObjectValue {
 			outer.Skip()
 			return outer.Error == nil
 		}
-		var (
-			status   int
-			id       string
-			index    string
-			hasError bool
-		)
-		outer.ReadObjectCB(func(inner *jsoniter.Iterator, k string) bool {
-			switch k {
-			case "status":
-				status = inner.ReadInt()
-			case "_id":
-				id = inner.ReadString()
-			case "_index":
-				index = inner.ReadString()
-			case "error":
-				hasError = hasError || inner.WhatIsNext() != jsoniter.NilValue
-				inner.Skip()
-			default:
-				inner.Skip()
-			}
-			if inner.Error != nil {
-				cbErr = fmt.Errorf("invalid bulk response item %d: %w", idx, inner.Error)
-				return false
-			}
-			return true
-		})
-		if cbErr != nil {
-			return false
+		if unknownSiblingHasFailure(outer) {
+			unknownSiblingFailed = true
 		}
-		if outer.Error != nil {
-			cbErr = fmt.Errorf("invalid bulk response item %d: %w", idx, outer.Error)
-			return false
-		}
-		if hasError || (status >= http.StatusBadRequest && (op != "delete" || status != http.StatusNotFound)) {
-			found = bulkItemError{
-				position: idx,
-				status:   status,
-				id:       id,
-				index:    index,
-				msg:      string(rawItem) + "\n",
-			}
-			hasFail = true
-			return false
-		}
-		return true
+		return outer.Error == nil
 	})
 	if cbErr != nil {
 		return bulkItemError{}, false, cbErr
 	}
 	if sub.Error != nil {
 		return bulkItemError{}, false, fmt.Errorf("invalid bulk response item %d: %w", idx, sub.Error)
+	}
+	if knownOpCount != 1 {
+		return bulkItemError{}, false, fmt.Errorf("invalid bulk response item %d: expected exactly one operation", idx)
+	}
+	if sawUnknownSibling {
+		if hasFail {
+			// Unknown siblings disable conflict ignore fail-closed while keeping
+			// the known operation's failure status and message.
+			found.errType = ""
+		} else if unknownSiblingFailed {
+			// Preserve the known operation's status for retry decisions so a failing
+			// unknown sibling does not supply a retry status for a successful write.
+			found = bulkItemError{
+				position: idx,
+				status:   parsedOp.status,
+				errType:  "",
+				op:       knownOp,
+				id:       parsedOp.id,
+				index:    parsedOp.index,
+				msg:      string(rawItem) + "\n",
+			}
+			hasFail = true
+		}
 	}
 	if hasFail {
 		return found, true, nil
@@ -2235,7 +2569,7 @@ func (b *Bulk) bulkRequestMultiCluster(items []*dcpElasticsearch.BatchItem) erro
 		if esClient, ok := b.esClients[ck]; !ok || esClient == nil {
 			err := fmt.Errorf("unknown elasticsearch cluster key %q", ck)
 			actions := getActions(items)
-			b.finalizeProcess(actions, fillErrorDataWithBulkRequestError(actions, err))
+			b.finalizeProcess(actions, fillErrorDataWithBulkRequestError(actions, err), nil)
 			return err
 		}
 	}
@@ -2285,12 +2619,13 @@ func (b *Bulk) bulkRequestPartitionForCluster(
 		}
 	}()
 
+	clusterPolicy := b.conflictPolicyForCluster(clusterKey, esSettings)
 	var err error
 	retry := esSettings.Retry
 	if retry != nil && retry.Enabled {
-		err = b.requestFuncWithRetry(0, partition, esClient, retry)()
+		err = b.requestFuncWithRetry(clusterPolicy, partition, esClient, retry)()
 	} else {
-		err = b.requestFunc(0, partition, esClient, esSettings.MaxRetries)()
+		err = b.requestFunc(clusterPolicy, partition, esClient, esSettings.MaxRetries)()
 	}
 	completed = true
 	b.recordBulkRequestOutcome(clusterKey, err)
@@ -2314,9 +2649,13 @@ func panicOnUnauthorized(r *client.Response) {
 	panicUnauthorizedMessage(r.Preview(maxResponseErrorPreviewSize))
 }
 
-func hasResponseError(r *client.Response, batchActions []*document.ESActionDocument) (map[int]string, error) {
+func hasResponseError(
+	r *client.Response,
+	batchActions []*document.ESActionDocument,
+	clusterPolicy config.VersionConflictPolicy,
+) (map[int]string, map[int]dcpElasticsearch.VersionConflictError, error) {
 	if r == nil {
-		return nil, errors.New("elasticsearch response is nil")
+		return nil, nil, errors.New("elasticsearch response is nil")
 	}
 	defer func() {
 		if r.Body != nil {
@@ -2325,35 +2664,54 @@ func hasResponseError(r *client.Response, batchActions []*document.ESActionDocum
 	}()
 	panicOnUnauthorized(r)
 	if r.IsError() {
-		return nil, fmt.Errorf("bulk request has error %v", r.Preview(maxResponseErrorPreviewSize))
+		return nil, nil, fmt.Errorf("bulk request has error %v", r.Preview(maxResponseErrorPreviewSize))
 	}
 	data, err := r.Bytes()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	itemErrors, err := parseBulkItemErrorsBytesWithCount(data, len(batchActions))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(itemErrors) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return joinItemErrors(itemErrors, batchActions)
+	return joinItemErrors(itemErrors, batchActions, clusterPolicy)
 }
 
-func joinItemErrors(itemErrors []bulkItemError, batchActions []*document.ESActionDocument) (map[int]string, error) {
-	ivd := make(map[int]string, len(itemErrors))
+func joinItemErrors(
+	itemErrors []bulkItemError,
+	batchActions []*document.ESActionDocument,
+	clusterPolicy config.VersionConflictPolicy,
+) (map[int]string, map[int]dcpElasticsearch.VersionConflictError, error) {
+	failures := make(map[int]string, len(itemErrors))
+	var conflicts map[int]dcpElasticsearch.VersionConflictError
 	for _, ie := range itemErrors {
 		if ie.position < 0 || ie.position >= len(batchActions) || batchActions[ie.position] == nil {
 			msg := fmt.Sprintf("malformed bulk response: item position %d out of range [0, %d)\n", ie.position, len(batchActions))
-			return fillErrorDataWithBulkRequestError(batchActions, errors.New(msg)), errors.New(msg)
+			return fillErrorDataWithBulkRequestError(batchActions, errors.New(msg)), nil, errors.New(msg)
 		}
-		ivd[ie.position] = ie.msg
+		if shouldIgnoreVersionConflict(batchActions[ie.position], ie, clusterPolicy) {
+			if conflicts == nil {
+				conflicts = make(map[int]dcpElasticsearch.VersionConflictError)
+			}
+			conflicts[ie.position] = dcpElasticsearch.VersionConflictError{
+				Status: ie.status,
+				Type:   ie.errType,
+				Reason: ie.errReason,
+			}
+			continue
+		}
+		failures[ie.position] = ie.msg
 	}
-	return ivd, formatAggregatedErrors(
+	if len(failures) == 0 {
+		return nil, conflicts, nil
+	}
+	return failures, conflicts, formatAggregatedErrors(
 		"bulk request has error. Errors will be listed below:\n",
 		batchActions,
-		ivd,
+		failures,
 	)
 }
 
@@ -2411,12 +2769,16 @@ func (b *Bulk) UnlockMetrics() {
 	b.metricCounterMutex.Unlock()
 }
 
-func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorData map[int]string) {
+func (b *Bulk) finalizeProcess(
+	batchActions []*document.ESActionDocument,
+	errorData map[int]string,
+	conflicts map[int]dcpElasticsearch.VersionConflictError,
+) {
 	if len(batchActions) == 0 {
 		return
 	}
 	reqCtx := b.requestContext()
-	if len(errorData) == 0 {
+	if len(errorData) == 0 && len(conflicts) == 0 {
 		b.LockMetrics()
 		for _, action := range batchActions {
 			b.countSuccessLocked(action)
@@ -2444,6 +2806,8 @@ func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorD
 		}
 		if _, ok := errorData[i]; ok {
 			b.countErrorLocked(action)
+		} else if _, ok := conflicts[i]; ok {
+			b.countConflictIgnoredLocked(action)
 		} else {
 			b.countSuccessLocked(action)
 		}
@@ -2453,6 +2817,7 @@ func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorD
 	if b.sinkResponseHandler == nil {
 		return
 	}
+	conflictHandler, hasConflictHandler := b.sinkResponseHandler.(dcpElasticsearch.VersionConflictHandler)
 	for i, action := range batchActions {
 		if action == nil {
 			continue
@@ -2464,12 +2829,41 @@ func (b *Bulk) finalizeProcess(batchActions []*document.ESActionDocument, errorD
 				Action:  &actionCopy,
 				Err:     errors.New(errMsg),
 			})
+		} else if conflictErr, ok := conflicts[i]; ok {
+			if hasConflictHandler {
+				errCopy := conflictErr
+				conflictHandler.OnConflict(&dcpElasticsearch.SinkResponseHandlerContext{
+					Context: reqCtx,
+					Action:  &actionCopy,
+					Err:     &errCopy,
+				})
+			}
 		} else {
 			b.sinkResponseHandler.OnSuccess(&dcpElasticsearch.SinkResponseHandlerContext{
 				Context: reqCtx,
 				Action:  &actionCopy,
 			})
 		}
+	}
+}
+
+func (b *Bulk) countConflictIgnoredLocked(action *document.ESActionDocument) {
+	if action == nil || b.metric == nil {
+		return
+	}
+	switch action.Type {
+	case document.Index:
+		if b.metric.IndexingConflictActionCounter == nil {
+			b.metric.IndexingConflictActionCounter = make(map[string]int64)
+		}
+		incrementBoundedIndexCounter(b.metric.IndexingConflictActionCounter, action.IndexName)
+	case document.Delete:
+		if b.metric.DeletionConflictActionCounter == nil {
+			b.metric.DeletionConflictActionCounter = make(map[string]int64)
+		}
+		incrementBoundedIndexCounter(b.metric.DeletionConflictActionCounter, action.IndexName)
+	default:
+		// External versioning is only valid on Index and Delete actions.
 	}
 }
 

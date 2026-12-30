@@ -304,3 +304,206 @@ func TestPipeline_FanOutAndForceCommitSyncDrain(t *testing.T) {
 			stragglerAcked.Load(), stragglerCommitted.Load())
 	}
 }
+
+func TestOrderedSameKeyFlush_ExternalVersionAndInvalidActions(t *testing.T) {
+	for _, concurrent := range []int{1, 4} {
+		t.Run(fmt.Sprintf("concurrent_%d", concurrent), func(t *testing.T) {
+			var mu sync.Mutex
+			var reqBodies []string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				reqBodies = append(reqBodies, string(raw))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"errors":false}`))
+			}))
+			defer srv.Close()
+
+			es, err := client.NewClient(client.Config{Addresses: []string{srv.URL}, DisableRetry: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer es.Close()
+
+			handler := &recordingSinkHandler{}
+			cfg := &config.Config{
+				Elasticsearch: config.Elasticsearch{
+					Urls:                   []string{srv.URL},
+					CollectionIndexMapping: map[string]string{"_default": "idx"},
+					BatchSizeLimit:         100,
+					BatchTickerDuration:    time.Hour,
+					ConcurrentRequest:      concurrent,
+				},
+			}
+			cfg.ApplyDefaults()
+
+			b, err := NewBulk(cfg, func() {}, map[string]*client.Client{"": es}, handler)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+
+			takeBodies := func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				out := append([]string(nil), reqBodies...)
+				reqBodies = nil
+				return out
+			}
+
+			// 1) Descending external versions 12 -> 11 on key "ext-k" must NOT overwrite;
+			//    they must flush in two sequential _bulk requests with a single final Ack.
+			var acks atomic.Int32
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("ext-k"), []byte(`{"v":12}`), nil).
+						WithExternalVersion(12),
+					document.NewIndexActionWithIndexName("idx", []byte("ext-k"), []byte(`{"v":11}`), nil).
+						WithExternalVersion(11),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 1: expected exactly 1 Ack across ordered chunk split, got %d", got)
+			}
+			if got := takeBodies(); len(got) != 2 || !strings.Contains(got[0], `"version":12`) || !strings.Contains(got[1], `"version":11`) {
+				t.Fatalf("descending external versions collapsed or reordered: %v", got)
+			}
+
+			// 2) External followed by unconditional action on the same key also flushes in order.
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("mixed-k"), []byte(`{"v":2}`), nil).
+						WithExternalVersion(2),
+					document.NewIndexActionWithIndexName("idx", []byte("mixed-k"), []byte(`{"v":3}`), nil),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 2: expected 1 Ack, got %d", got)
+			}
+			if got := takeBodies(); len(got) != 2 ||
+				!strings.Contains(got[0], `"version":2`) ||
+				strings.Contains(got[1], `"version"`) ||
+				!strings.Contains(got[1], `{"v":3}`) {
+				t.Fatalf("external followed by unconditional action collapsed or kept version: %v", got)
+			}
+
+			// 3) Valid v11 followed by locally invalid v12 (CAS=0): v11 flushes and succeeds before invalid v12 errors.
+			handler.mu.Lock()
+			handler.success = nil
+			handler.errors = nil
+			handler.mu.Unlock()
+
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("mix-k"), []byte(`{"v":11}`), nil).
+						WithExternalVersion(11),
+					document.NewIndexActionWithIndexName("idx", []byte("mix-k"), []byte(`{"v":12}`), nil).
+						WithExternalVersionFromCAS(0),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 3: expected 1 Ack, got %d", got)
+			}
+			if got := takeBodies(); len(got) != 1 || !strings.Contains(got[0], `"version":11`) {
+				t.Fatalf("valid v11 did not flush before invalid v12: %v", got)
+			}
+			handler.mu.Lock()
+			succLen, errLen := len(handler.success), len(handler.errors)
+			handler.mu.Unlock()
+			if succLen != 1 || errLen != 1 {
+				t.Fatalf("expected 1 success (v11) and 1 error (invalid v12), got %d / %d", succLen, errLen)
+			}
+
+			// 4) Unconditional Index with explicit ConflictPolicyStrict remains deduplicatable.
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("dedup-k"), []byte(`{"v":1}`), nil).
+						WithConflictPolicy(document.ConflictPolicyStrict),
+					document.NewIndexActionWithIndexName("idx", []byte("dedup-k"), []byte(`{"v":2}`), nil).
+						WithConflictPolicy(document.ConflictPolicyStrict),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 4: expected 1 Ack, got %d", got)
+			}
+			if got := takeBodies(); len(got) != 1 || strings.Contains(got[0], `"v":1`) || !strings.Contains(got[0], `"v":2`) {
+				t.Fatalf("unconditional Strict actions should deduplicate to v:2 in 1 call, got: %v", got)
+			}
+
+			// 5) Switching version modes must not coalesce equal or older writes.
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("seq-k"), []byte(`{"v":12}`), nil).
+						WithExternalVersion(12),
+					document.NewIndexActionWithIndexName("idx", []byte("seq-k"), []byte(`{"v":12}`), nil).
+						WithExternalGTEVersion(12),
+					document.NewIndexActionWithIndexName("idx", []byte("seq-k"), []byte(`{"v":11}`), nil).
+						WithExternalGTEVersion(11),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 5: expected 1 Ack, got %d", got)
+			}
+			want := []string{
+				`"version":12,"version_type":"external"`,
+				`"version":12,"version_type":"external_gte"`,
+				`"version":11,"version_type":"external_gte"`,
+			}
+			got5 := takeBodies()
+			if len(got5) != len(want) {
+				t.Fatalf("expected %d ordered requests, got %d: %v", len(want), len(got5), got5)
+			}
+			for i, meta := range want {
+				if !strings.Contains(got5[i], meta) {
+					t.Fatalf("request %d missing %s: %v", i, meta, got5[i])
+				}
+			}
+
+			// 6) Equal-version external_gte Index -> Delete -> Index sequence flushes as 3 ordered requests.
+			b.ProcessBatch(1, func(int) (time.Time, string, []document.ESActionDocument) {
+				return time.Now(), "_default", []document.ESActionDocument{
+					document.NewIndexActionWithIndexName("idx", []byte("ordered-gte"), []byte(`{"value":"A"}`), nil).
+						WithExternalGTEVersion(100),
+					document.NewDeleteActionWithIndexName("idx", []byte("ordered-gte"), nil).
+						WithExternalGTEVersion(100),
+					document.NewIndexActionWithIndexName("idx", []byte("ordered-gte"), []byte(`{"value":"B"}`), nil).
+						WithExternalGTEVersion(100),
+				}
+			}, func() { acks.Add(1) }, nil)
+			b.Drain()
+
+			if got := acks.Swap(0); got != 1 {
+				t.Fatalf("case 6: expected 1 Ack, got %d", got)
+			}
+			wantGTE := []string{
+				`{"index":{"_index":"idx","_id":"ordered-gte","version":100,"version_type":"external_gte"}}`,
+				`{"delete":{"_index":"idx","_id":"ordered-gte","version":100,"version_type":"external_gte"}}`,
+				`{"index":{"_index":"idx","_id":"ordered-gte","version":100,"version_type":"external_gte"}}`,
+			}
+			got6 := takeBodies()
+			if len(got6) != len(wantGTE) {
+				t.Fatalf("expected %d ordered GTE requests, got %d: %v", len(wantGTE), len(got6), got6)
+			}
+			for i, meta := range wantGTE {
+				if !strings.Contains(got6[i], meta) {
+					t.Fatalf("ordered GTE request %d missing %s: %v", i, meta, got6[i])
+				}
+			}
+			if !strings.Contains(got6[0], `{"value":"A"}`) || !strings.Contains(got6[2], `{"value":"B"}`) {
+				t.Fatalf("ordered GTE source payloads reordered or dropped: %v", got6)
+			}
+		})
+	}
+}

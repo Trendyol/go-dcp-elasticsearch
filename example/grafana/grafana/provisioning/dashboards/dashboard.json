@@ -89,7 +89,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(cbgo_elasticsearch_connector_action_total_current{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"}[$__rate_interval])) or vector(0)",
+          "expr": "((sum(rate(cbgo_elasticsearch_connector_action_total_current{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"}[$__rate_interval])) or vector(0)) + (sum(rate(cbgo_elasticsearch_connector_action_conflict_ignored_total{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"}[$__rate_interval])) or vector(0)))",
           "legendFormat": "",
           "range": true,
           "refId": "A"
@@ -598,7 +598,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Per-second Elasticsearch actions by action_type (index/delete) and result (success/error).",
+      "description": "Per-second Elasticsearch actions by action_type (index/delete) and result (success/error/conflict_ignored).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -729,6 +729,17 @@
           "legendFormat": "{{action_type}} / {{result}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (action_type) (rate(cbgo_elasticsearch_connector_action_conflict_ignored_total{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"}[$__rate_interval]))",
+          "legendFormat": "{{action_type}} / conflict_ignored",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "ES Action Rate by Type & Result",
@@ -739,7 +750,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Per-second Elasticsearch actions grouped by target index_name and result.",
+      "description": "Per-second Elasticsearch actions grouped by target index_name and result (including conflict_ignored).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -840,6 +851,17 @@
           "legendFormat": "{{index_name}} ({{result}})",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (index_name) (rate(cbgo_elasticsearch_connector_action_conflict_ignored_total{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"}[$__rate_interval]))",
+          "legendFormat": "{{index_name}} (conflict_ignored)",
+          "range": true,
+          "refId": "B"
         }
       ],
       "title": "ES Action Rate by Target Index",
@@ -1383,7 +1405,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Cumulative Elasticsearch actions processed since startup by action_type/result, plus skipped actions.",
+      "description": "Cumulative Elasticsearch actions processed since startup by action_type/result, plus skipped and conflict-ignored actions.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1538,6 +1560,17 @@
           "legendFormat": "skipped",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (action_type) (cbgo_elasticsearch_connector_action_conflict_ignored_total{bucket=~\"$bucket\",group=~\"$group\",instance=~\"$instance\",index_name=~\"$index\"})",
+          "legendFormat": "{{action_type}} / conflict_ignored",
+          "range": true,
+          "refId": "C"
         }
       ],
       "title": "Cumulative ES Actions & Skips",
@@ -5768,7 +5801,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(cbgo_elasticsearch_connector_action_total_current, index_name)",
+        "definition": "label_values({__name__=~\"cbgo_elasticsearch_connector_action_total_current|cbgo_elasticsearch_connector_action_conflict_ignored_total\"}, index_name)",
         "hide": 0,
         "includeAll": true,
         "label": "ES Index",
@@ -5776,7 +5809,7 @@
         "name": "index",
         "options": [],
         "query": {
-          "query": "label_values(cbgo_elasticsearch_connector_action_total_current, index_name)",
+          "query": "label_values({__name__=~\"cbgo_elasticsearch_connector_action_total_current|cbgo_elasticsearch_connector_action_conflict_ignored_total\"}, index_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

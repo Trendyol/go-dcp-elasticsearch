@@ -22,3 +22,13 @@ func TestCollector_NilDescAndInvalidHistogramSumGuards(t *testing.T) {
 		t.Fatalf("expected 0 emitted metrics for nil/invalid inputs, got %d", len(ch))
 	}
 }
+
+func TestCollector_ConflictIgnoredNegativeGuard(t *testing.T) {
+	desc := newDesc("elasticsearch_connector_action_conflict_ignored", "total", "help", "action_type", "index_name")
+	ch := make(chan prometheus.Metric, 4)
+	emitConstMetric(ch, desc, prometheus.CounterValue, -1, "index", "orders")
+	emitConstMetric(ch, desc, prometheus.CounterValue, 3, "index", "orders")
+	if len(ch) != 1 {
+		t.Fatalf("expected only non-negative conflict counter emitted, got %d", len(ch))
+	}
+}

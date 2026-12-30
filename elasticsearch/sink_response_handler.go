@@ -2,6 +2,7 @@ package elasticsearch
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/Trendyol/go-dcp-elasticsearch/config"
 	"github.com/Trendyol/go-dcp-elasticsearch/elasticsearch/client"
@@ -36,4 +37,29 @@ type SinkResponseHandler interface {
 	OnInit(ctx *SinkResponseHandlerInitContext)
 	OnBeforeBulk(ctx *SinkResponseHandlerBulkContext)
 	OnAfterBulk(ctx *SinkResponseHandlerBulkContext)
+}
+
+// VersionConflictHandler is an optional extension interface that SinkResponseHandler
+// implementations may satisfy to observe 409 version conflicts ignored by policy.
+type VersionConflictHandler interface {
+	OnConflict(ctx *SinkResponseHandlerContext)
+}
+
+// VersionConflictError describes an Elasticsearch 409 version_conflict_engine_exception
+// classified as an ignored conflict.
+type VersionConflictError struct {
+	Status int
+	Type   string
+	Reason string
+}
+
+func (e *VersionConflictError) Error() string {
+	if e == nil {
+		return ""
+	}
+	base := "elasticsearch version conflict (" + strconv.Itoa(e.Status) + " " + e.Type + ")"
+	if e.Reason != "" {
+		return base + ": " + e.Reason
+	}
+	return base
 }

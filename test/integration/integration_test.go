@@ -153,6 +153,70 @@ func TestElasticsearch_TravelSampleBackfillDiscoveryAndAuth(t *testing.T) {
 				return esCount(t, es, legacyIdx) == 1
 			})
 		})
+
+		t.Run("es7_legacy_type_name_external", func(t *testing.T) {
+			const legacyExtIdx = "test-es7-type-ext"
+			esCreateIndex(t, es, legacyExtIdx, `{"settings":{"number_of_shards":1,"number_of_replicas":0,"index.gc_deletes":"5m"}}`)
+			t.Cleanup(func() { esDeleteIndex(t, es, legacyExtIdx) })
+			cbFlushBucket(t, env, "live-test")
+			cbFlushBucket(t, env, "checkpoint")
+
+			events := newOCCEventLog()
+			recorder := newOCCRecordingHandler()
+			cfg := baseLiveConfig(env, "grp-es7-type-ext", 0, config.Elasticsearch{
+				Username:               env.esUser,
+				Password:               env.esPass,
+				TypeName:               "_doc",
+				BatchSizeLimit:         25,
+				BatchTickerDuration:    50 * time.Millisecond,
+				CollectionIndexMapping: map[string]string{"_default": legacyExtIdx},
+			})
+			rc7Ext := startConnector(t, dcpelasticsearch.NewConnectorBuilder(cfg).
+				SetMapper(newExternalCASMapper(legacyExtIdx, events)).
+				SetSinkResponseHandler(recorder))
+			cb := newCBAgent(t, env, "live-test")
+
+			const t2Payload = `{"step":1}`
+			cb.upsert(t, "_default", "_default", "t2", []byte(t2Payload), 0)
+			var cas1 int64
+			waitFor(t, 30*time.Second, "es7 typed external index t2", func() bool {
+				requireNotPanicked(t, rc7Ext)
+				observed, ok := events.casForPayload(t2Payload)
+				if !ok {
+					return false
+				}
+				cas1 = observed
+				version, source, found := tryGetDocVersionAndSource(t, es, legacyExtIdx, "t2")
+				return found && version == cas1 && source["step"] == float64(1)
+			})
+
+			cb.remove(t, "_default", "_default", "t2")
+			var deleteCAS int64
+			waitFor(t, 30*time.Second, "es7 typed external delete t2", func() bool {
+				requireNotPanicked(t, rc7Ext)
+				observed, ok := events.deleteCASFor("t2")
+				if !ok || observed <= cas1 {
+					return false
+				}
+				deleteCAS = observed
+				return recorder.successFor(document.Delete, "t2", deleteCAS) == 1
+			})
+			if st, _ := esGetDoc(t, es, legacyExtIdx, "t2", ""); st != http.StatusNotFound {
+				t.Fatalf("expected 404 after typed external delete, got status %d", st)
+			}
+			for _, wire := range []string{
+				recorder.wireFor(document.Index, "t2", cas1),
+				recorder.wireFor(document.Delete, "t2", deleteCAS),
+			} {
+				if !strings.Contains(wire, `"_type":"_doc"`) || !strings.Contains(wire, `"version_type":"external"`) {
+					t.Fatalf("expected ES 7 wire item to carry _type and external version_type, got %q", wire)
+				}
+			}
+			// Probing at deleteCAS (>> cas1+1) proves ES recorded an external tombstone
+			// at >= deleteCAS rather than incrementing internal _version via an unconditional delete.
+			requireExternalVersionConflict(t, es, legacyExtIdx, "t2", "", deleteCAS)
+			requireNoOCCErrors(t, recorder)
+		})
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	dcpConfig "github.com/Trendyol/go-dcp/config"
+	"gopkg.in/yaml.v3"
 )
 
 func Test_ApplyDefaults_RetryDefaultsOnlyWhenEnabled(t *testing.T) {
@@ -187,5 +188,75 @@ func Test_NormalizeClusterKeyAndClusters(t *testing.T) {
 	}}
 	if err := dup.NormalizeElasticsearchClusterKeys(); err == nil {
 		t.Fatal("expected duplicate normalized key error")
+	}
+}
+
+func Test_VersionConflictPolicy_DefaultsInheritanceAndClone(t *testing.T) {
+	// Default is strict and inherited by named clusters.
+	def := &Config{Elasticsearch: Elasticsearch{
+		Urls: []string{"http://localhost:9200"},
+		Clusters: map[string]Elasticsearch{
+			"analytics": {Urls: []string{"http://localhost:9201"}},
+		},
+	}}
+	def.ApplyDefaults()
+	if def.Elasticsearch.VersionConflictPolicy == nil || *def.Elasticsearch.VersionConflictPolicy != VersionConflictPolicyStrict {
+		t.Fatalf("root default VersionConflictPolicy = %v, want strict", def.Elasticsearch.VersionConflictPolicy)
+	}
+	analytics := def.Elasticsearch.Clusters["analytics"]
+	if analytics.VersionConflictPolicy == nil || *analytics.VersionConflictPolicy != VersionConflictPolicyStrict {
+		t.Fatalf("analytics VersionConflictPolicy = %v, want strict", analytics.VersionConflictPolicy)
+	}
+	if analytics.VersionConflictPolicy == def.Elasticsearch.VersionConflictPolicy {
+		t.Fatal("inherited VersionConflictPolicy must not alias root pointer")
+	}
+
+	// YAML unmarshal: root ignore_external inherited by analytics, overridden by explicit strict on critical.
+	rawYAML := `
+elasticsearch:
+  urls: ["http://localhost:9200"]
+  versionConflictPolicy: ignore_external
+  clusters:
+    analytics:
+      urls: ["http://es-analytics:9200"]
+    critical:
+      urls: ["http://es-critical:9200"]
+      versionConflictPolicy: strict
+`
+	var parsed Config
+	if err := yaml.Unmarshal([]byte(rawYAML), &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	parsed.ApplyDefaults()
+	if err := parsed.Validate(); err != nil {
+		t.Fatalf("parsed.Validate: %v", err)
+	}
+	if parsed.Elasticsearch.VersionConflictPolicy == nil || *parsed.Elasticsearch.VersionConflictPolicy != VersionConflictPolicyIgnoreExternal {
+		t.Fatalf("root = %v, want ignore_external", parsed.Elasticsearch.VersionConflictPolicy)
+	}
+	if p := parsed.Elasticsearch.Clusters["analytics"].VersionConflictPolicy; p == nil || *p != VersionConflictPolicyIgnoreExternal {
+		t.Fatalf("analytics = %v, want ignore_external", p)
+	}
+	if p := parsed.Elasticsearch.Clusters["critical"].VersionConflictPolicy; p == nil || *p != VersionConflictPolicyStrict {
+		t.Fatalf("critical = %v, want strict", p)
+	}
+
+	// Clone deep-copies VersionConflictPolicy pointers on root and clusters.
+	cloned := parsed.Clone()
+	if cloned.Elasticsearch.VersionConflictPolicy == nil {
+		t.Fatal("cloned root VersionConflictPolicy is nil")
+	}
+	*cloned.Elasticsearch.VersionConflictPolicy = VersionConflictPolicyStrict
+	cAnalytics := cloned.Elasticsearch.Clusters["analytics"]
+	if cAnalytics.VersionConflictPolicy == nil {
+		t.Fatal("cloned analytics VersionConflictPolicy is nil")
+	}
+	*cAnalytics.VersionConflictPolicy = VersionConflictPolicyStrict
+	cloned.Elasticsearch.Clusters["analytics"] = cAnalytics
+	if parsed.Elasticsearch.VersionConflictPolicy == nil || *parsed.Elasticsearch.VersionConflictPolicy != VersionConflictPolicyIgnoreExternal {
+		t.Fatal("mutating cloned root VersionConflictPolicy mutated original")
+	}
+	if p := parsed.Elasticsearch.Clusters["analytics"].VersionConflictPolicy; p == nil || *p != VersionConflictPolicyIgnoreExternal {
+		t.Fatal("mutating cloned cluster VersionConflictPolicy mutated original")
 	}
 }

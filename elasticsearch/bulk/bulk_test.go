@@ -27,7 +27,14 @@ const (
 )
 
 func getEsActionJSON(docID []byte, action document.EsAction, indexName string, routing *string, source []byte, typeName []byte) []byte {
-	return appendEsActionJSON(nil, docID, action, indexName, routing, source, typeName)
+	doc := document.ESActionDocument{
+		ID:        docID,
+		Type:      action,
+		IndexName: indexName,
+		Routing:   routing,
+		Source:    source,
+	}
+	return appendActionJSON(nil, &doc, typeName)
 }
 
 func Test_getEsActionJSON(t *testing.T) {
@@ -143,7 +150,7 @@ func TestBulk_executeSinkResponseHandler(t *testing.T) {
 		sut := Bulk{}
 
 		// When
-		sut.finalizeProcess(nil, nil)
+		sut.finalizeProcess(nil, nil, nil)
 
 		// Then
 	})
@@ -169,7 +176,7 @@ func TestBulk_executeSinkResponseHandler(t *testing.T) {
 		}
 
 		// When
-		sut.finalizeProcess(batchActions, errorData)
+		sut.finalizeProcess(batchActions, errorData, nil)
 		time.Sleep(1 * time.Second)
 
 		// Then

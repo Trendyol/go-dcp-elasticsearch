@@ -55,6 +55,13 @@ Common customization patterns:
   `NewIndexAction` or `NewDocUpdateAction`.
 * **Partial / script updates:** Use `document.NewDocUpdateAction` (`example/doc-update/main.go`) or
   `document.NewScriptUpdateAction` (`example/script-update/main.go`).
+* **External versioning & conflict policy:** Use `.WithExternalVersionFromCAS(event.Cas)` / `.WithExternalVersion(v)`
+  (or `.WithExternalGTEVersionFromCAS(event.Cas)` / `.WithExternalGTEVersion(v)` when equal versions should be applied
+  again) on full-document `Index`/`Delete` actions and `.WithConflictPolicy(...)` for per-action overrides. Note that
+  `WithExternal*VersionFromCAS` latches `ErrCASVersionOverflow` onto the action instead of returning `nil` so invalid
+  CAS values are rejected locally (`OnError`, or `cbes-rejects` when `RejectionLogSinkResponseHandler` is installed, or
+  fail-stop when no handler is installed) rather than being silently acknowledged (see
+  [Chapter 10](10_concurrency_and_versioning_.md)).
 * **Fan-out (multiple actions per event):** Return multiple `ESActionDocument` values (typically with explicit index
   names via `New*ActionWithIndexName`). When appending an action would exceed `batchSizeLimit` or `batchByteSizeLimit`,
   the [Bulk Processor](06_bulk_processor_.md) automatically chunks them (a single action larger than

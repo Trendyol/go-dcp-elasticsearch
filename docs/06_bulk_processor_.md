@@ -16,6 +16,7 @@ at-least-once offset acknowledgment and checkpoint commits.
 | `batchByteSizeLimit` | `10mb` | Max byte size per bulk request (integer bytes or string like `"10mb"`). |
 | `concurrentRequest` | `4` | Max concurrent pipelined in-flight bulk requests (matches CBES `concurrentRequests`). Each request carries up to full `batchSizeLimit` / `batchByteSizeLimit`. Set `1` for zero-goroutine synchronous mode. |
 | `maxRetries` | `math.MaxInt` | Per-request retry limit for `io.ErrUnexpectedEOF` (and ES client transport retries) when `retry.enabled` is `false`. |
+| `versionConflictPolicy` | `"strict"` | Cluster-level `409` handling for external-versioned actions (`"strict"` \| `"ignore_external"`, inherited by named `clusters`). |
 | `retry.*` | disabled | Optional per-cluster selective retry layer (see [Selective Retry Layer](#selective-retry-layer)). |
 
 ## Entry Point & At-Least-Once Ordering
@@ -80,15 +81,21 @@ CBES's `concurrentRequests` semantics:
 
 * **Reusable contiguous NDJSON arena (`ndjsonArena`):** Encoded Bulk API lines are appended sequentially into a single
   contiguous `[]byte` arena (per `batchSlot` in pipelined mode, or per `Bulk` in synchronous mode — reset via `[:0]`
-  after each flush and dropped only if capacity exceeds `16 MiB`, or detached along with `batch`/`batchItems`/`actions`
+  after each flush unless oversized, or detached along with `batch`/`batchItems`/`actions`
   when a `SinkResponseHandler` is installed so retained pointers stay valid), paired with a reused `batchItems` backing
   slice and zero-allocation RFC 8259 `helper.AppendEscapedJSONString` escaping — eliminating per-document `sync.Pool`
   boxing and heap allocations.
-* **In-batch deduplication (`batchKeys`):** Each prepared action's collision-free uvarint length-prefixed composite key
-  over `(normalized clusterKey, ID, IndexName, optional Routing)` (`appendActionKey`) is built in a reusable scratch
-  buffer (`keyBuf`) without `fmt.Sprintf`. Later updates to the same key overwrite the existing slot in place and update
-  `batchByteSize` / `batchBytes`. On reset, `clear(batchKeys)` retains hash-table buckets across batches (shrinking
-  only when oversized). Per-item bulk response errors are tracked strictly by **position** (`map[int]string`).
+* **In-batch deduplication & ordered flushes (`batchKeys`):** Each prepared action's
+  collision-free uvarint length-prefixed composite key over `(normalized clusterKey, ID, IndexName, optional Routing)`
+  (`appendActionKey`) is built in a reusable scratch buffer (`keyBuf`) without `fmt.Sprintf`. When **both** the buffered
+  item and the incoming item are plain unconditional actions, the incoming item overwrites the existing slot in place.
+  Whenever **either** side has a valid external version or fails concurrency validation (including invalid
+  external-version attempts or standalone `ConflictPolicyIgnore`), the active batch/slot flushes before appending so
+  same-key operations never collapse. When a
+  `SinkResponseHandler` is installed and a small ordered flush detaches slices, replacement slice
+  capacities scale down to the flushed batch size to prevent hot-key allocation amplification. Locally invalid actions are filtered at send
+  time via `partitionValidActions` and finalized with the other per-item outcomes via `finalizeProcess` (see
+  [Chapter 10](10_concurrency_and_versioning_.md)).
 * **Rebalance discard:** Handled natively inside `go-dcp`'s `BatchConsumer` (`DiscardVBuckets` compacts retained items
   into a fresh arena on incremental rebalance; `DiscardAllBuffered` drops unacked events on forced-full rebalance or
   checkpoint reset).
@@ -110,9 +117,11 @@ Inside `sendBatch()` (called directly by pipelined `executeBatch()` and wrapped 
 4. **Streaming error parser:** `parseBulkItemErrorsBytesWithCount` validates the full root JSON object with a pooled
    `jsoniter.ConfigFastest` iterator (requiring `"errors"`, rejecting truncated/trailing data, validating `"items"`
    array length when present, and failing when `"errors": true` reports no item errors), materializing only failed items.
-5. **Batched metric counting:** `finalizeProcess` updates per-index counters inline under a **single** `LockMetrics()`
-   acquisition per cluster partition request (instead of spawning a goroutine per document), skipping key construction
-   when `len(errorData) == 0`, then invokes `OnSuccess`/`OnError` outside the metrics lock.
+   For `"errors": false`, the parser trusts Elasticsearch's summary and counts items when present without inspecting
+   individual statuses or errors.
+5. **Batched metric counting:** `finalizeProcess` updates per-index success/error/ignored-conflict counters
+   inline under a **single** `LockMetrics()` acquisition per cluster partition request, then invokes
+   `OnSuccess`/`OnConflict`/`OnError` outside the metrics lock.
 
 ## Selective Retry Layer
 
@@ -178,7 +187,7 @@ sequenceDiagram
             Bulk->>ES: Re-submit retryable subset
             ES-->>Bulk: HTTP response
         end
-        Bulk->>Handler: OnSuccess / OnError (once per item)
+        Bulk->>Handler: OnSuccess / OnConflict / OnError (once per item)
     end
     alt Error & no SinkResponseHandler (or HTTP 401)
         Note over Bulk: Halt FIFO acks; panic (sync) or record fatalErr & panic on next batch/Drain
