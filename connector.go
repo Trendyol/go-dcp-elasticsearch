@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -242,6 +241,13 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, string, []d
 	return item.EventTime, item.CollectionName, c.mapper(e)
 }
 
+func (c *connector) mapParallel(batch *models.Batch) [][]document.ESActionDocument {
+	return models.MapBatch(batch, 0, func(_ int, item *models.BatchItem) []document.ESActionDocument {
+		_, _, actions := c.mapBatchItem(item)
+		return actions
+	})
+}
+
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 {
 		return nil
@@ -254,10 +260,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		}
 		// Pass an isolated view so batchMapper cannot break batch.Ack via reslicing,
 		// in-place item mutation, or premature Ack/Commit calls.
-		view := &models.Batch{
-			Items: slices.Clone(origItems),
-			Bytes: batch.Bytes,
-		}
+		view := batch.View()
 		mapped := c.batchMapper(view)
 		if len(mapped) > len(origItems) {
 			logger.Log.Warn(
@@ -280,6 +283,15 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		)
 		return nil
 	}
+	if batch.Workers() > 1 && len(origItems) > 1 && !c.bulk.IsClosed() {
+		mapped := c.mapParallel(batch)
+		c.bulk.ProcessBatch(len(origItems), func(i int) (time.Time, string, []document.ESActionDocument) {
+			item := &origItems[i]
+			return item.EventTime, item.CollectionName, mapped[i]
+		}, batch.Ack, batch.Commit)
+		return nil
+	}
+
 	c.bulk.ProcessBatch(
 		len(origItems),
 		func(i int) (time.Time, string, []document.ESActionDocument) {
